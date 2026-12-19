@@ -1,0 +1,92 @@
+ServeMate Community Licence
+Version 2.0
+Copyright (c) 2026 Anshuman Mander
+
+Scope
+
+This licence covers the original ServeMate (formerly ServerMate) code,
+documentation and assets, whether you build from source or download an
+official copy. Anshuman Mander grants the non-exclusive permissions below
+worldwide, subject to these terms. All other rights are reserved.
+
+Inspection and personal use
+
+Anyone may read and inspect the source, make private copies, build and
+test ServeMate to verify its behaviour, and publish findings without
+redistributing the software. This includes security and privacy audits.
+Please report security issues privately to the maintainers first.
+
+Individuals may install, run, privately modify and self-host ServeMate
+for their own personal purposes, including learning and hobby projects.
+This permission is perpetual and free of charge, with no registration
+or usage limits. Keep the copyright, attribution and licence notices in
+your copies. You do not have to display public credit for personal use.
+
+Personal use excludes professional work, paid work and use for or on
+behalf of any organisation, even on a personal device. The permissions
+for inspection, independent clients and TalkMate apply separately.
+
+Independent clients
+
+Anyone may write and distribute independent clients, including commercial
+clients, that communicate with a separately installed, lawfully used copy
+of ServeMate through its documented interfaces. You may use interface
+names, data formats and example requests needed for compatibility.
+Each installation still needs permission for its actual use. Selling a
+client gives no right to supply ServeMate or run it for customers.
+
+TalkMate
+
+If you are authorised to use TalkMate, you may install and run the copy
+of ServeMate supplied with it as part of TalkMate, including at work,
+to the extent your TalkMate terms permit. No separate ServeMate fee
+applies for that use. This permission does not cover standalone use,
+serving other apps or redistributing either product.
+
+Organisation licence
+
+Except as expressly permitted here, professional use and use by or for
+any organisation require a paid written licence from Anshuman Mander
+in advance. This includes freelancers doing client work, internal use
+by businesses of any size, hospitals, schools, universities, charities
+and government bodies, regardless of profit or funding.
+
+The written agreement identifies the licensee, permitted users and
+deployments, term and fee. It permits internal use only unless expressly
+agreed otherwise. Discounts and fee waivers require written approval.
+
+Product integration and redistribution
+
+You need a separate written agreement in advance to incorporate protected
+ServeMate code or assets into another product, bundle, publish, distribute,
+sublicense or resell original or modified copies, or offer ServeMate to
+others as a hosted service. This applies to free and paid products,
+including competing products. Giving credit is not permission.
+
+Anshuman Mander may accept or decline each request. The agreement must
+identify the authorised product or service, permitted uses, distribution
+rights, term, fees and any attribution requirements. Only the rights
+expressly agreed are granted. A separate written agreement prevails where
+it conflicts with this licence for the use it covers.
+
+Contributions
+
+ServeMate does not accept external contributions. Please do not submit
+code, patches or documentation changes. You may report bugs and security
+issues. This policy does not limit the private modifications permitted
+above.
+
+Other rights
+
+Third-party components, fonts, recordings and models remain subject to
+their own terms. This licence grants no trademark rights in names, logos
+or branding and implies no endorsement. It does not restrict independent
+implementations of unprotected ideas, rights under other licences or
+repository hosting terms, or rights that applicable law preserves.
+
+Warranty
+
+To the extent permitted by law, the software is provided as is, without
+warranty of any kind. The copyright holders are not liable for damages
+arising from its use. Nothing here excludes any non-excludable rights
+or remedies.

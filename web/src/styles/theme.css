@@ -1,0 +1,365 @@
+/* ServeMate Colors. The page uses these tokens only.
+ *
+ * Light is a warm cream canvas (#f1eeee) with a near-white panel, soft cream
+ * cards (#f4f1f1) and warm near-black type. Dark is warm near-black: the page (#171414) is the
+ * darkest part, and the sidebar and the cards (#201d1d) sit a step lighter.
+ * Ink is the one accent: near-black in light, cream in dark. It marks what
+ * is live, on or selected: primary actions, toggles, links, focus. Colour is kept for status (green, amber,
+ * red) and for the Home graphs, never for structure.
+ *
+ * Surfaces are defined by hairlines and barely-there layered shadows.
+ */
+
+:root {
+  /* ---- Surfaces ---- */
+  --light-color-canvas: #f1eeee;
+  --dark-color-canvas: #201d1d;
+  --light-color-surface: #fdfcfc;
+  --dark-color-surface: #171414;
+  --light-color-surface-raised: #f4f1f1;
+  --dark-color-surface-raised: #201d1d;
+  /* Modal panels and their text fields */
+  --light-color-modal: #fdfcfc;
+  --dark-color-modal: #201d1d;
+  --light-color-modal-field: #fdfcfc;
+  --dark-color-modal-field: #171414;
+  --light-color-surface-field: #fdfcfc;
+  --dark-color-surface-field: #110e0e;
+  --light-color-surface-subtle: #f8f7f7;
+  --dark-color-surface-subtle: #1b1818;
+  --light-color-surface-sunk: #ebe7e7;
+  --dark-color-surface-sunk: #110e0e;
+  --light-color-surface-hover: #ebe7e7;
+  --dark-color-surface-hover: #282424;
+  --light-color-surface-hover-tile: #f1eeee;
+  --dark-color-surface-hover-tile: #383333;
+  /* Tooltips: a dark chip in both appearances */
+  --light-color-ink: #201d1d;
+  --dark-color-ink: #0f0c0c;
+  --color-text-on-ink: #fdfcfc;
+  /* The "night" band: near-black, the one dark island on a page
+     (the Home hero and the promo slabs) */
+  --color-night: #0f0f0f;
+  /* Hover wash for elements with no lighter step left in the scale */
+  --light-color-overlay-hover: rgba(15, 0, 0, 0.045);
+  --dark-color-overlay-hover: rgba(255, 255, 255, 0.06);
+
+  /* ---- Text ---- */
+  --light-color-text-primary: #201d1d;
+  --dark-color-text-primary: #fdfcfc;
+  --light-color-text-secondary: #424245;
+  --dark-color-text-secondary: #d4d0d0;
+  --light-color-text-muted: #646262;
+  --dark-color-text-muted: #a8a5a5;
+  --light-color-text-whisper: #8a8787;
+  --dark-color-text-whisper: #868282;
+
+  /* ---- Borders: hairlines (black/white at low alpha, composite anywhere) ---- */
+  --light-color-border: rgba(15, 0, 0, 0.12);
+  --dark-color-border: rgba(255, 255, 255, 0.1);
+  --light-color-border-strong: rgba(15, 0, 0, 0.2);
+  --dark-color-border-strong: rgba(255, 255, 255, 0.18);
+  /* A visible-but-quiet line: the dashed reopen chip. */
+  --light-color-border-subtle: #d6d1d1;
+  --dark-color-border-subtle: rgba(255, 255, 255, 0.16);
+
+  /* ---- Primary accent: ink ---- */
+  --light-color-accent: #201d1d;
+  --dark-color-accent: #fdfcfc;
+  --light-color-accent-soft: rgba(32, 29, 29, 0.1);
+  --dark-color-accent-soft: rgba(253, 252, 252, 0.14);
+  --light-color-accent-muted: #b5b0b0;
+  --dark-color-accent-muted: #6e6b6b;
+
+  /* ---- Primary actions (the accent), their pressed step and labels ---- */
+  --light-color-action: var(--light-color-accent);
+  --dark-color-action: var(--dark-color-accent);
+  --light-color-action-pressed: #0f0000;
+  --dark-color-action-pressed: #e4dfdf;
+  --light-color-action-text: #fdfcfc;
+  --dark-color-action-text: #201d1d;
+
+  /* ---- Search-match highlight, a soft ink wash behind primary text ---- */
+  --light-color-highlight: rgba(32, 29, 29, 0.14);
+  --dark-color-highlight: rgba(253, 252, 252, 0.2);
+  --color-text-on-highlight: var(--color-text-primary);
+
+  /* ---- Navigation selection: a neutral grey tile with primary text ---- */
+  --light-color-nav-selection: #e4dfdf;
+  --dark-color-nav-selection: #322e2e;
+  --light-color-nav-selection-text: #201d1d;
+  --dark-color-nav-selection-text: #fdfcfc;
+
+  /* ---- Switch when off: track and thumb, quieter than one that is on ---- */
+  --light-color-switch-off: #bdb8b8;
+  --dark-color-switch-off: #4a4545;
+  --light-color-switch-thumb-off: #ffffff;
+  --dark-color-switch-thumb-off: #d9d7d3;
+
+  /* ---- Data visualisation: the Home graphs use the sticker green ---- */
+  --light-color-chart: #1aae39;
+  --dark-color-chart: #4cc764;
+  --light-color-chart-muted: #a6dfb2;
+  --dark-color-chart-muted: #2b6e3a;
+  --light-color-chart-bar-idle: #e7e2e2;
+  --dark-color-chart-bar-idle: #3a3535;
+  --light-color-heat-empty: #ebe7e7;
+  --dark-color-heat-empty: #2f2b2b;
+
+  /* ---- Status ---- */
+  --light-color-success: #1a8f34;
+  --dark-color-success: #4cc764;
+  --light-color-warning: #dd5b00;
+  --dark-color-warning: #ff9a4d;
+  --light-color-error: #d4332f;
+  --dark-color-error: #ff7369;
+  --light-color-error-soft: #fdebec;
+  --dark-color-error-soft: rgba(255, 115, 105, 0.14);
+  /* The label on a destructive fill */
+  --light-color-text-on-error: #fdfcfc;
+  --dark-color-text-on-error: #201d1d;
+
+  /* ---- Elevation: barely-there layered shadows ---- */
+  /* Level 1 — soft: raised cards, focused fields, floating buttons */
+  --light-shadow-soft:
+    rgba(0, 0, 0, 0.01) 0 0.175px 1.041px, rgba(0, 0, 0, 0.02) 0 0.8px 2.925px,
+    rgba(0, 0, 0, 0.027) 0 2.025px 7.847px, rgba(0, 0, 0, 0.04) 0 4px 18px;
+  --dark-shadow-soft:
+    rgba(0, 0, 0, 0.12) 0 0.8px 2.925px, rgba(0, 0, 0, 0.16) 0 2.025px 7.847px,
+    rgba(0, 0, 0, 0.2) 0 4px 18px;
+  /* Level 2 — elevated: modals, popovers, menus, toasts */
+  --light-shadow-lifted:
+    rgba(0, 0, 0, 0.01) 0 1px 3px, rgba(0, 0, 0, 0.02) 0 3px 7px,
+    rgba(0, 0, 0, 0.02) 0 7px 15px, rgba(0, 0, 0, 0.04) 0 14px 28px,
+    rgba(0, 0, 0, 0.05) 0 23px 52px;
+  --dark-shadow-lifted:
+    rgba(0, 0, 0, 0.16) 0 3px 7px, rgba(0, 0, 0, 0.2) 0 7px 15px,
+    rgba(0, 0, 0, 0.24) 0 14px 28px, rgba(0, 0, 0, 0.3) 0 23px 52px;
+  /* Shadow colours, for the few shadows that need their own geometry */
+  --light-shadow-elevated: rgba(0, 0, 0, 0.06);
+  --dark-shadow-elevated: rgba(0, 0, 0, 0.3);
+  --light-shadow-floating: rgba(0, 0, 0, 0.12);
+  --dark-shadow-floating: rgba(0, 0, 0, 0.5);
+
+  /* ---- Night-band scrim over a backdrop photograph (96°, near-opaque black on the leading edge) ---- */
+  --light-scrim-0: rgba(0, 0, 0, 0.9);
+  --light-scrim-34: rgba(0, 0, 0, 0.74);
+  --light-scrim-100: rgba(0, 0, 0, 0.18);
+  --dark-scrim-0: rgba(0, 0, 0, 0.94);
+  --dark-scrim-34: rgba(0, 0, 0, 0.83);
+  --dark-scrim-100: rgba(0, 0, 0, 0.34);
+
+  /* Active palette — defaults to light, follows the OS via the media query
+     below, or is forced by `data-theme` (see the overrides below). */
+  --scrim-0: var(--light-scrim-0);
+  --scrim-34: var(--light-scrim-34);
+  --scrim-100: var(--light-scrim-100);
+  --color-canvas: var(--light-color-canvas);
+  --color-surface: var(--light-color-surface);
+  --color-surface-raised: var(--light-color-surface-raised);
+  --color-modal: var(--light-color-modal);
+  --color-modal-field: var(--light-color-modal-field);
+  --color-surface-field: var(--light-color-surface-field);
+  --color-surface-subtle: var(--light-color-surface-subtle);
+  --color-surface-sunk: var(--light-color-surface-sunk);
+  --color-surface-hover: var(--light-color-surface-hover);
+  --color-surface-hover-tile: var(--light-color-surface-hover-tile);
+  --color-ink: var(--light-color-ink);
+  --color-overlay-hover: var(--light-color-overlay-hover);
+  --color-text-primary: var(--light-color-text-primary);
+  --color-text-secondary: var(--light-color-text-secondary);
+  --color-text-muted: var(--light-color-text-muted);
+  --color-text-whisper: var(--light-color-text-whisper);
+  --color-border: var(--light-color-border);
+  --color-border-strong: var(--light-color-border-strong);
+  --color-border-subtle: var(--light-color-border-subtle);
+  --color-accent: var(--light-color-accent);
+  --color-accent-soft: var(--light-color-accent-soft);
+  --color-accent-muted: var(--light-color-accent-muted);
+  --color-action: var(--light-color-action);
+  --color-action-pressed: var(--light-color-action-pressed);
+  --color-action-text: var(--light-color-action-text);
+  --color-highlight: var(--light-color-highlight);
+  --color-nav-selection: var(--light-color-nav-selection);
+  --color-nav-selection-text: var(--light-color-nav-selection-text);
+  --color-switch-off: var(--light-color-switch-off);
+  --color-switch-thumb-off: var(--light-color-switch-thumb-off);
+  --color-chart: var(--light-color-chart);
+  --color-chart-muted: var(--light-color-chart-muted);
+  --color-chart-bar-idle: var(--light-color-chart-bar-idle);
+  --color-heat-empty: var(--light-color-heat-empty);
+  --color-success: var(--light-color-success);
+  --color-warning: var(--light-color-warning);
+  --color-error: var(--light-color-error);
+  --color-error-soft: var(--light-color-error-soft);
+  --color-text-on-error: var(--light-color-text-on-error);
+  --shadow-elevated: var(--light-shadow-elevated);
+  --shadow-soft: var(--light-shadow-soft);
+  --shadow-lifted: var(--light-shadow-lifted);
+  --shadow-floating: var(--light-shadow-floating);
+
+  /* Legacy aliases used across older screens (settings, onboarding, footer).
+     They map onto the design system so those screens stay coherent. */
+  --color-text: var(--color-text-primary);
+  --color-background: var(--color-canvas);
+  --color-logo-primary: var(--color-text-primary);
+  --color-logo-stroke: var(--color-text-primary);
+  --color-text-stroke: #f6f6f6;
+  --color-mid-gray: #a39e98;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --scrim-0: var(--dark-scrim-0);
+    --scrim-34: var(--dark-scrim-34);
+    --scrim-100: var(--dark-scrim-100);
+    --color-canvas: var(--dark-color-canvas);
+    --color-surface: var(--dark-color-surface);
+    --color-surface-raised: var(--dark-color-surface-raised);
+    --color-modal: var(--dark-color-modal);
+    --color-modal-field: var(--dark-color-modal-field);
+    --color-surface-field: var(--dark-color-surface-field);
+    --color-surface-subtle: var(--dark-color-surface-subtle);
+    --color-surface-sunk: var(--dark-color-surface-sunk);
+    --color-surface-hover: var(--dark-color-surface-hover);
+    --color-surface-hover-tile: var(--dark-color-surface-hover-tile);
+    --color-ink: var(--dark-color-ink);
+    --color-overlay-hover: var(--dark-color-overlay-hover);
+    --color-text-primary: var(--dark-color-text-primary);
+    --color-text-secondary: var(--dark-color-text-secondary);
+    --color-text-muted: var(--dark-color-text-muted);
+    --color-text-whisper: var(--dark-color-text-whisper);
+    --color-border: var(--dark-color-border);
+    --color-border-strong: var(--dark-color-border-strong);
+    --color-border-subtle: var(--dark-color-border-subtle);
+    --color-accent: var(--dark-color-accent);
+    --color-accent-soft: var(--dark-color-accent-soft);
+    --color-accent-muted: var(--dark-color-accent-muted);
+    --color-action: var(--dark-color-action);
+    --color-action-pressed: var(--dark-color-action-pressed);
+    --color-action-text: var(--dark-color-action-text);
+    --color-highlight: var(--dark-color-highlight);
+    --color-nav-selection: var(--dark-color-nav-selection);
+    --color-nav-selection-text: var(--dark-color-nav-selection-text);
+    --color-switch-off: var(--dark-color-switch-off);
+    --color-switch-thumb-off: var(--dark-color-switch-thumb-off);
+    --color-chart: var(--dark-color-chart);
+    --color-chart-muted: var(--dark-color-chart-muted);
+    --color-chart-bar-idle: var(--dark-color-chart-bar-idle);
+    --color-heat-empty: var(--dark-color-heat-empty);
+    --color-success: var(--dark-color-success);
+    --color-warning: var(--dark-color-warning);
+    --color-error: var(--dark-color-error);
+    --color-error-soft: var(--dark-color-error-soft);
+    --color-text-on-error: var(--dark-color-text-on-error);
+    --shadow-elevated: var(--dark-shadow-elevated);
+    --shadow-soft: var(--dark-shadow-soft);
+    --shadow-lifted: var(--dark-shadow-lifted);
+    --shadow-floating: var(--dark-shadow-floating);
+  }
+}
+
+/*
+ * Explicit theme override, driven by the `theme` setting via
+ * `document.documentElement.dataset.theme`. When set, the higher-specificity
+ * attribute selectors win over the `prefers-color-scheme` media query above.
+ * Lives here (not in App.css) so every window that imports the shared palette
+ * honours the override.
+ */
+:root[data-theme="light"] {
+  --scrim-0: var(--light-scrim-0);
+  --scrim-34: var(--light-scrim-34);
+  --scrim-100: var(--light-scrim-100);
+  --color-canvas: var(--light-color-canvas);
+  --color-surface: var(--light-color-surface);
+  --color-surface-raised: var(--light-color-surface-raised);
+  --color-modal: var(--light-color-modal);
+  --color-modal-field: var(--light-color-modal-field);
+  --color-surface-field: var(--light-color-surface-field);
+  --color-surface-subtle: var(--light-color-surface-subtle);
+  --color-surface-sunk: var(--light-color-surface-sunk);
+  --color-surface-hover: var(--light-color-surface-hover);
+  --color-surface-hover-tile: var(--light-color-surface-hover-tile);
+  --color-ink: var(--light-color-ink);
+  --color-overlay-hover: var(--light-color-overlay-hover);
+  --color-text-primary: var(--light-color-text-primary);
+  --color-text-secondary: var(--light-color-text-secondary);
+  --color-text-muted: var(--light-color-text-muted);
+  --color-text-whisper: var(--light-color-text-whisper);
+  --color-border: var(--light-color-border);
+  --color-border-strong: var(--light-color-border-strong);
+  --color-border-subtle: var(--light-color-border-subtle);
+  --color-accent: var(--light-color-accent);
+  --color-accent-soft: var(--light-color-accent-soft);
+  --color-accent-muted: var(--light-color-accent-muted);
+  --color-action: var(--light-color-action);
+  --color-action-pressed: var(--light-color-action-pressed);
+  --color-action-text: var(--light-color-action-text);
+  --color-highlight: var(--light-color-highlight);
+  --color-nav-selection: var(--light-color-nav-selection);
+  --color-nav-selection-text: var(--light-color-nav-selection-text);
+  --color-switch-off: var(--light-color-switch-off);
+  --color-switch-thumb-off: var(--light-color-switch-thumb-off);
+  --color-chart: var(--light-color-chart);
+  --color-chart-muted: var(--light-color-chart-muted);
+  --color-chart-bar-idle: var(--light-color-chart-bar-idle);
+  --color-heat-empty: var(--light-color-heat-empty);
+  --color-success: var(--light-color-success);
+  --color-warning: var(--light-color-warning);
+  --color-error: var(--light-color-error);
+  --color-error-soft: var(--light-color-error-soft);
+  --color-text-on-error: var(--light-color-text-on-error);
+  --shadow-elevated: var(--light-shadow-elevated);
+  --shadow-soft: var(--light-shadow-soft);
+  --shadow-lifted: var(--light-shadow-lifted);
+  --shadow-floating: var(--light-shadow-floating);
+}
+
+:root[data-theme="dark"] {
+  --scrim-0: var(--dark-scrim-0);
+  --scrim-34: var(--dark-scrim-34);
+  --scrim-100: var(--dark-scrim-100);
+  --color-canvas: var(--dark-color-canvas);
+  --color-surface: var(--dark-color-surface);
+  --color-surface-raised: var(--dark-color-surface-raised);
+  --color-modal: var(--dark-color-modal);
+  --color-modal-field: var(--dark-color-modal-field);
+  --color-surface-field: var(--dark-color-surface-field);
+  --color-surface-subtle: var(--dark-color-surface-subtle);
+  --color-surface-sunk: var(--dark-color-surface-sunk);
+  --color-surface-hover: var(--dark-color-surface-hover);
+  --color-surface-hover-tile: var(--dark-color-surface-hover-tile);
+  --color-ink: var(--dark-color-ink);
+  --color-overlay-hover: var(--dark-color-overlay-hover);
+  --color-text-primary: var(--dark-color-text-primary);
+  --color-text-secondary: var(--dark-color-text-secondary);
+  --color-text-muted: var(--dark-color-text-muted);
+  --color-text-whisper: var(--dark-color-text-whisper);
+  --color-border: var(--dark-color-border);
+  --color-border-strong: var(--dark-color-border-strong);
+  --color-border-subtle: var(--dark-color-border-subtle);
+  --color-accent: var(--dark-color-accent);
+  --color-accent-soft: var(--dark-color-accent-soft);
+  --color-accent-muted: var(--dark-color-accent-muted);
+  --color-action: var(--dark-color-action);
+  --color-action-pressed: var(--dark-color-action-pressed);
+  --color-action-text: var(--dark-color-action-text);
+  --color-highlight: var(--dark-color-highlight);
+  --color-nav-selection: var(--dark-color-nav-selection);
+  --color-nav-selection-text: var(--dark-color-nav-selection-text);
+  --color-switch-off: var(--dark-color-switch-off);
+  --color-switch-thumb-off: var(--dark-color-switch-thumb-off);
+  --color-chart: var(--dark-color-chart);
+  --color-chart-muted: var(--dark-color-chart-muted);
+  --color-chart-bar-idle: var(--dark-color-chart-bar-idle);
+  --color-heat-empty: var(--dark-color-heat-empty);
+  --color-success: var(--dark-color-success);
+  --color-warning: var(--dark-color-warning);
+  --color-error: var(--dark-color-error);
+  --color-error-soft: var(--dark-color-error-soft);
+  --color-text-on-error: var(--dark-color-text-on-error);
+  --shadow-elevated: var(--dark-shadow-elevated);
+  --shadow-soft: var(--dark-shadow-soft);
+  --shadow-lifted: var(--dark-shadow-lifted);
+  --shadow-floating: var(--dark-shadow-floating);
+}

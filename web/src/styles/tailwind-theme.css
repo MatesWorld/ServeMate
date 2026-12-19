@@ -1,0 +1,111 @@
+/* The design tokens as Tailwind utilities. The app and ServeMate's settings
+   page (server/web) both import this file. */
+
+/* Register the shared color tokens (src/styles/theme.css) as Tailwind
+   utilities */
+@theme inline {
+  /* Design tokens: see theme.css */
+  --color-canvas: var(--color-canvas);
+  --color-surface: var(--color-surface);
+  --color-surface-raised: var(--color-surface-raised);
+  --color-modal: var(--color-modal);
+  --color-surface-field: var(--color-surface-field);
+  --color-surface-sunk: var(--color-surface-sunk);
+  --color-surface-hover: var(--color-surface-hover);
+  --color-surface-hover-tile: var(--color-surface-hover-tile);
+  --color-ink: var(--color-ink);
+  --color-night: var(--color-night);
+  --color-text-on-ink: var(--color-text-on-ink);
+  --color-overlay-hover: var(--color-overlay-hover);
+  --color-text-primary: var(--color-text-primary);
+  --color-text-secondary: var(--color-text-secondary);
+  --color-text-muted: var(--color-text-muted);
+  --color-text-whisper: var(--color-text-whisper);
+  --color-border: var(--color-border);
+  --color-border-strong: var(--color-border-strong);
+  --color-border-subtle: var(--color-border-subtle);
+  --color-accent: var(--color-accent);
+  --color-accent-soft: var(--color-accent-soft);
+  --color-accent-muted: var(--color-accent-muted);
+  --color-action: var(--color-action);
+  --color-action-pressed: var(--color-action-pressed);
+  --color-action-text: var(--color-action-text);
+  --color-highlight: var(--color-highlight);
+  --color-text-on-highlight: var(--color-text-on-highlight);
+  --color-nav-selection: var(--color-nav-selection);
+  --color-nav-selection-text: var(--color-nav-selection-text);
+  --color-switch-off: var(--color-switch-off);
+  --color-switch-thumb-off: var(--color-switch-thumb-off);
+  --color-chart: var(--color-chart);
+  --color-chart-muted: var(--color-chart-muted);
+  --color-chart-bar-idle: var(--color-chart-bar-idle);
+  --color-heat-empty: var(--color-heat-empty);
+  --color-success: var(--color-success);
+  --color-error-soft: var(--color-error-soft);
+  --color-text-on-error: var(--color-text-on-error);
+
+  /* Legacy tokens still used by older screens */
+  --color-text: var(--color-text);
+  --color-background: var(--color-background);
+  --color-logo-primary: var(--color-logo-primary);
+  --color-logo-stroke: var(--color-logo-stroke);
+  --color-text-stroke: var(--color-text-stroke);
+  --color-mid-gray: var(--color-mid-gray);
+  --color-warning: var(--color-warning);
+  --color-error: var(--color-error);
+
+  /* One family, Inter, everywhere. Serif is only the wordmark's
+     "Mate"; mono is only for code in release notes and the debug log. */
+  --font-sans:
+    "Inter", -apple-system, system-ui, "Segoe UI", Helvetica, Arial, sans-serif;
+  --font-serif: "Newsreader", Georgia, "Times New Roman", serif;
+  --font-mono:
+    ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* Layered, barely-there elevation (light/dark aware) */
+  --shadow-soft: var(--shadow-soft);
+  --shadow-lifted: var(--shadow-lifted);
+}
+
+/* Shape and type scales, as Tailwind utilities.
+   Corners grow with the part: rounded-xs (tags, key caps), -sm (rows),
+   -md (buttons, fields, menus), -lg (cards), -xl (dialogs, banners, the
+   main panel), -full (toggles, badges, dots, progress bars).
+   Each text-* style sets size, line height, tracking and weight together. */
+@theme {
+  --radius-xs: 4px;
+  --radius-sm: 5px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+
+  --text-heading-1: 34px;
+  --text-heading-1--line-height: 1.15;
+  --text-heading-1--letter-spacing: -0.7px;
+  --text-heading-1--font-weight: 500;
+  --text-heading-2: 20px;
+  --text-heading-2--line-height: 1.3;
+  --text-heading-2--letter-spacing: -0.2px;
+  --text-heading-2--font-weight: 500;
+  --text-heading-3: 18px;
+  --text-heading-3--line-height: 1.3;
+  --text-heading-3--letter-spacing: -0.1px;
+  --text-heading-3--font-weight: 500;
+  --text-title: 16px;
+  --text-title--line-height: 1.4;
+  --text-title--letter-spacing: 0px;
+  --text-title--font-weight: 600;
+  --text-body-md: 16px;
+  --text-body-md--line-height: 1.5;
+  --text-body-sm: 15px;
+  --text-body-sm--line-height: 1.33;
+  --text-button: 16px;
+  --text-button--line-height: 1.5;
+  --text-button--font-weight: 500;
+  --text-caption: 14px;
+  --text-caption--line-height: 1.43;
+  --text-eyebrow: 12px;
+  --text-eyebrow--line-height: 1.33;
+  --text-eyebrow--letter-spacing: 0.125px;
+  --text-eyebrow--font-weight: 600;
+}

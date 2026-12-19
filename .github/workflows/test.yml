@@ -1,0 +1,153 @@
+name: test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  # The server carries its settings page as one built file, src/page.html.
+  # It must be the build of what is in web/.
+  page:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - name: Build the settings page
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Check src/page.html is that build
+        run: git diff --stat --exit-code -- src/page.html
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      # Check the SDK against LunarG's published digest before unpacking it.
+      - name: Install the Vulkan SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o sdk.tar.xz https://vulkan.lunarg.com/sdk/download/1.4.335.0/linux/vulkansdk-linux-x86_64-1.4.335.0.tar.xz
+          echo "ccab8047f33ef848e3928c7fdd19987b35da3085ad20178f473acc230fa3c5f2  sdk.tar.xz" | sha256sum --check
+          tar -xf sdk.tar.xz
+          sdk="$RUNNER_TEMP/1.4.335.0/x86_64"
+          test -x "$sdk/bin/glslc"
+          echo "VULKAN_SDK=$sdk" >> "$GITHUB_ENV"
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run the tests
+        run: cargo test --locked
+      # An app that bundles the server names where it keeps the speech
+      # library (build.rs): the binary must look there.
+      - name: Check an app's library folder reaches the binary
+        env:
+          SERVEMATE_APP_LIB_DIR: TalkMate
+        run: |
+          cargo build --locked
+          readelf -d target/debug/servemate | tee /dev/stderr | grep -F '$ORIGIN/../lib/TalkMate'
+
+  # The Windows runner includes Visual Studio, CMake and Ninja.
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install the Vulkan SDK
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'vulkan.exe'
+          Invoke-WebRequest https://vulkan.lunarg.com/sdk/download/1.4.335.0/windows/vulkansdk-windows-X64-1.4.335.0.exe -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '15096bafc1488177b094fe5f5c8070e8cb5331d665f6905ebbaa44a75cfa316c') {
+            throw 'Vulkan SDK checksum mismatch'
+          }
+          $sdk = 'C:\VulkanSDK\1.4.335.0'
+          $process = Start-Process -FilePath $installer -ArgumentList "--root $sdk --accept-licenses --default-answer --confirm-command install" -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw 'Vulkan SDK installation failed' }
+          Add-Content -Path $env:GITHUB_ENV -Value "VULKAN_SDK=$sdk"
+          Add-Content -Path $env:GITHUB_PATH -Value "$sdk\Bin"
+      # Both the llama.cpp checkout and its generated shader paths can
+      # exceed the Windows path limit under Cargo's default folders.
+      - name: Use short Cargo paths and Ninja
+        shell: pwsh
+        run: |
+          $target = Join-Path $env:GITHUB_WORKSPACE 'target'
+          New-Item -ItemType Directory -Force -Path $target | Out-Null
+          subst S: $target
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to map S: to the Cargo target folder' }
+          Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_HOME=C:\sm'
+          Add-Content -Path $env:GITHUB_ENV -Value 'CARGO_TARGET_DIR=S:\'
+          Add-Content -Path $env:GITHUB_ENV -Value 'CMAKE_GENERATOR=Ninja'
+          ninja --version
+          if (-not (Test-Path -LiteralPath (Join-Path $env:VULKAN_SDK 'Bin\glslc.exe') -PathType Leaf)) {
+            throw "The Vulkan SDK has no glslc ($env:VULKAN_SDK)"
+          }
+      # Ninja needs the compiler and Windows SDK environment before CMake runs.
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run the tests
+        run: cargo test --locked
+
+  # GitHub's hosted Apple Silicon image: Metal, and Xcode 26 for the
+  # FluidAudio shim, which needs Swift 6.2 or newer.
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install the Metal compiler
+        run: |
+          xcodebuild -version
+          swift --version
+          if ! xcrun --no-cache -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcodebuild -showComponent MetalToolchain
+            xcrun --no-cache -sdk macosx metal --version
+          fi
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run the tests
+        run: cargo test --locked
+      # fluid-asr is the FluidAudio shim's Rust side, which only macOS builds.
+      - name: Run the FluidAudio adapter's tests
+        run: cargo test --locked -p fluid-asr
+      - name: Run the FluidAudio shim's tests
+        run: swift test --package-path native/swift/fluidaudio-shim --configuration release

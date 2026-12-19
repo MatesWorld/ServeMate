@@ -1,0 +1,9 @@
+[build]
+
+[env]
+# Metal is only enabled on macOS. Compile its shaders during the native build
+# instead of making the first launch compile embedded shader source.
+GGML_METAL_EMBED_LIBRARY = "OFF"
+# Applies to native code and base Metal shaders. The optional tensor library
+# keeps its explicit macOS 26 target from llama.cpp.
+MACOSX_DEPLOYMENT_TARGET = "14.0"

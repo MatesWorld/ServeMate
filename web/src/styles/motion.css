@@ -1,0 +1,126 @@
+/* ServeMate Motion
+ *
+ * How popups arrive and leave. Menus, pickers, tips and toasts are UI SDK
+ * popups: the SDK marks their first frame (`data-starting-style`) and their
+ * last moments (`data-ending-style`), and the transitions here run between.
+ * A modal is open while it is mounted, so it arrives with a plain CSS
+ * animation, and leaves as the copy that `useExitAnimation` puts in its
+ * place, marked `data-leaving`.
+ *
+ * Everything here is short and animates only opacity and transform, which the
+ * browser draws without re-laying-out the page. Arriving eases out so a popup
+ * answers the click at once; leaving is quicker still so it never lingers.
+ */
+
+:root {
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+}
+
+@keyframes motion-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes motion-fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes modal-panel-in {
+  from {
+    transform: translateY(6px) scale(0.97);
+  }
+}
+
+@keyframes modal-panel-out {
+  to {
+    transform: scale(0.98);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* Modals: the dimmed backdrop fades while the panel settles into place. */
+  .modal-backdrop {
+    animation: motion-fade-in 180ms ease-out;
+  }
+  .modal-panel {
+    animation: modal-panel-in 220ms var(--ease-out);
+  }
+}
+
+/* Menus and pickers grow from the corner nearest their button. The UI SDK
+   marks their first frame and their last moments, and keeps a closing one on
+   the page until its transition ends. */
+.popover-menu {
+  transform-origin: var(--transform-origin);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .popover-menu {
+    transition:
+      opacity 140ms var(--ease-out),
+      scale 140ms var(--ease-out);
+  }
+  .popover-menu[data-starting-style] {
+    opacity: 0;
+    scale: 0.96;
+  }
+  .popover-menu[data-ending-style] {
+    opacity: 0;
+    scale: 0.98;
+    transition-duration: 100ms;
+    transition-timing-function: var(--ease-in);
+  }
+}
+
+/* Hover labels wait a moment before they show, unless the pointer just left
+   another one: then the next shows at once. Tips fade out as they close. */
+.tip {
+  animation: motion-fade-in 120ms ease-out 300ms backwards;
+}
+.tip.tip-warm {
+  animation: none;
+}
+.tip,
+.info-tooltip {
+  transition: opacity 80ms var(--ease-in);
+}
+.info-tooltip[data-starting-style],
+.tip[data-ending-style],
+.info-tooltip[data-ending-style] {
+  opacity: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tip,
+  .info-tooltip {
+    transition: none;
+  }
+}
+
+/* A leaving copy is a still picture: nothing in it moves or reacts, apart
+   from the exit animations below. */
+[data-leaving] {
+  pointer-events: none;
+}
+[data-leaving] * {
+  animation: none !important;
+  transition: none !important;
+}
+
+.modal-backdrop[data-leaving] {
+  animation: motion-fade-out 150ms var(--ease-in) forwards;
+}
+.modal-panel[data-leaving] {
+  animation:
+    modal-panel-out 150ms var(--ease-in) forwards,
+    motion-fade-out 150ms var(--ease-in) forwards;
+}
+
+/* A modal is as tall as its content unless a class gives it a height. */
+@layer components {
+  .modal-panel {
+    height: fit-content;
+  }
+}

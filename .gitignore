@@ -1,0 +1,20 @@
+# Rust
+/target/
+
+# The settings page's build (web/)
+node_modules/
+/web/dist/
+
+# The FluidAudio shim's SwiftPM build
+/native/swift/fluidaudio-shim/.build/
+
+# Editors and systems
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local secrets: a catalogue signing key never goes in the repository
+*.key
+.env
+.env.*

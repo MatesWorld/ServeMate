@@ -1,0 +1,10 @@
+{
+  "updated": "2026-12-05",
+  "default": "opus",
+  "models": [
+    { "id": "haiku", "name": "Claude Haiku" },
+    { "id": "sonnet", "name": "Claude Sonnet" },
+    { "id": "opus", "name": "Claude Opus", "fast": true },
+    { "id": "fable", "name": "Claude Fable", "fast": true, "plan_check": true }
+  ]
+}
