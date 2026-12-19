@@ -6,10 +6,9 @@
 //! also runs: the server shows its page and passes it the code the page shows)
 //! and `claude auth logout`.
 //!
-//! Claude Code takes about a second to start, so one process is kept started
-//! and waiting. On a verified CLI, one space finishes local startup during
-//! recording. Each dictation gets its own process and a replacement starts
-//! at once. No conversation carries over into the next request.
+//! Claude Code takes about a second to start. A dictation and a result form
+//! can each prepare one process. On a verified CLI a space finishes startup
+//! during recording or typing. Each request starts a fresh conversation.
 //!
 //! The process runs with no tools, no project settings and no saved session:
 //! it can only read the instructions and the input, and write a reply.
@@ -164,8 +163,6 @@ struct Seen {
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// A waiting process nobody used for this long is stopped.
 const WARM_LIFETIME: Duration = Duration::from_secs(600);
-// Only this CLI has been verified to handle whitespace without a model turn.
-const LOCAL_BLANK_VERSION: &str = "2.1.347";
 /// The first Claude Code that refuses a schema it cannot use. Older ones
 /// answered in text instead.
 const RESULT_VERSION: &str = "2.1.205";
@@ -199,6 +196,7 @@ pub(crate) const HOST_SESSION_VARIABLES: [&str; 9] = [
 pub struct ClaudeCode {
     settings: Arc<Settings>,
     warm: Mutex<Option<Warm>>,
+    warm_form: Mutex<Option<Warm>>,
     warm_turn: AtomicU64,
     auth: Mutex<Option<(Instant, Auth)>>,
     plan: RwLock<Plan>,
@@ -295,6 +293,12 @@ impl Process {
     }
 }
 
+// Verify zero-turn startup separately with and without a schema.
+// Never assume newer CLIs handle whitespace the same way.
+fn supports_local_blank(version: &str, result: bool) -> bool {
+    version == "2.1.353" || (!result && version == "2.1.347")
+}
+
 fn local_blank(event: &serde_json::Value) -> bool {
     event["subtype"] == "success"
         && event["is_error"] == false
@@ -341,6 +345,7 @@ impl ClaudeCode {
         Self {
             settings,
             warm: Mutex::new(None),
+            warm_form: Mutex::new(None),
             warm_turn: AtomicU64::new(0),
             auth: Mutex::new(None),
             plan: RwLock::new(plan),
@@ -615,13 +620,14 @@ impl ClaudeCode {
         }
     }
 
-    /// Stops any warm idle Claude Code process and waits for it to exit so an
-    /// in-place CLI update or sign-out does not leave a running process behind.
+    /// Stop both waiting processes before an update or sign-out.
     pub async fn stop_warm(&self) {
         self.warm_turn.fetch_add(1, Ordering::SeqCst);
-        if let Some(mut warm) = self.warm.lock().await.take() {
-            let _ = warm.process._child.kill().await;
-            let _ = warm.process._child.wait().await;
+        for slot in [&self.warm, &self.warm_form] {
+            if let Some(mut warm) = slot.lock().await.take() {
+                let _ = warm.process._child.kill().await;
+                let _ = warm.process._child.wait().await;
+            }
         }
     }
 
@@ -770,21 +776,33 @@ impl ClaudeCode {
         }
     }
 
+    fn warm_slot(&self, result: bool) -> &Mutex<Option<Warm>> {
+        if result {
+            &self.warm_form
+        } else {
+            &self.warm
+        }
+    }
+
     pub async fn warm(
         self: &Arc<Self>,
         model: Option<String>,
         instructions: String,
+        result: bool,
         binary: Option<(String, FileStamp)>,
     ) {
         let turn = self.warm_turn.load(Ordering::SeqCst);
         let preparation = match binary {
-            Some((version, stamp)) if version == LOCAL_BLANK_VERSION => {
+            Some((version, stamp)) if supports_local_blank(&version, result) => {
                 Preparation::LocalBlank(stamp)
             }
             _ => Preparation::Start,
         };
-        self.prepare(self.purpose(model, instructions), turn, preparation)
-            .await;
+        let purpose = Purpose {
+            result,
+            ..self.purpose(model, instructions)
+        };
+        self.prepare(purpose, turn, preparation).await;
     }
 
     pub async fn generate(
@@ -798,7 +816,7 @@ impl ClaudeCode {
         };
         let started = Instant::now();
         let waiting = self
-            .warm
+            .warm_slot(purpose.result)
             .lock()
             .await
             .take_if(|warm| warm.purpose == purpose);
@@ -836,8 +854,7 @@ impl ClaudeCode {
             )),
         };
         match &reply {
-            // A form is asked for seldom: its process must not take the
-            // place of the one prepared for the next cleanup.
+            // A new writing session will prepare its own form on demand.
             Ok(_) if purpose.result => {}
             // The next request most likely asks for the same.
             Ok(_) => {
@@ -857,7 +874,8 @@ impl ClaudeCode {
     /// A recording knows its style. A guess after the previous reply must
     /// never evict a process already prepared for the next recording.
     async fn prepare(self: &Arc<Self>, purpose: Purpose, turn: u64, preparation: Preparation) {
-        let mut slot = self.warm.lock().await;
+        let result = purpose.result;
+        let mut slot = self.warm_slot(result).lock().await;
         if self.warm_turn.load(Ordering::SeqCst) != turn {
             return;
         }
@@ -899,10 +917,15 @@ impl ClaudeCode {
         *slot = Some(warm);
         let provider = Arc::downgrade(self);
         tokio::spawn(async move {
-            tokio::time::sleep(WARM_LIFETIME).await;
+            let lifetime = if result {
+                Duration::from_secs(90)
+            } else {
+                WARM_LIFETIME
+            };
+            tokio::time::sleep(lifetime).await;
             if let Some(provider) = provider.upgrade() {
                 provider
-                    .warm
+                    .warm_slot(result)
                     .lock()
                     .await
                     .take_if(|warm| warm.started == started);
@@ -1554,6 +1577,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_verified_cli_and_schema_combinations_receive_a_blank() {
+        assert!(supports_local_blank("2.1.347", false));
+        assert!(!supports_local_blank("2.1.347", true));
+        for result in [false, true] {
+            assert!(supports_local_blank("2.1.353", result));
+            assert!(!supports_local_blank("2.1.354", result));
+            assert!(!supports_local_blank("unknown", result));
+        }
+    }
+
+    #[test]
     fn blank_acknowledgement_requires_a_successful_local_no_op() {
         assert!(local_blank(&blank_result()));
         assert!(matches!(result_of(&blank_result()), Some(Err(_))));
@@ -1621,13 +1655,13 @@ pub(crate) mod tests {
             let fake = cleanup_cli(dir.path(), ack);
             let settings = Settings::open(crate::config::Home::at(dir.path())).unwrap();
             let claude = Arc::new(ClaudeCode::new(Arc::new(settings)));
-            let verified = (LOCAL_BLANK_VERSION.to_owned(), file_stamp(&fake).unwrap());
+            let verified = ("2.1.347".to_owned(), file_stamp(&fake).unwrap());
             claude.set_test_program(Some(fake));
             let purpose = claude.purpose(None, "Chat".into());
             claude.prepare(purpose, 0, Preparation::AfterReply).await;
             for _ in 0..2 {
                 claude
-                    .warm(None, "Chat".into(), Some(verified.clone()))
+                    .warm(None, "Chat".into(), false, Some(verified.clone()))
                     .await;
             }
             assert!(claude.warm.lock().await.as_ref().unwrap().blank_pending);
@@ -1653,12 +1687,11 @@ pub(crate) mod tests {
         let settings = Settings::open(crate::config::Home::at(dir.path())).unwrap();
         let claude = Arc::new(ClaudeCode::new(Arc::new(settings)));
         let hanging = write_hanging_cli(dir.path());
-        let verified = (
-            LOCAL_BLANK_VERSION.to_owned(),
-            file_stamp(&hanging).unwrap(),
-        );
+        let verified = ("2.1.347".to_owned(), file_stamp(&hanging).unwrap());
         claude.set_test_program(Some(hanging));
-        claude.warm(None, "Chat".into(), Some(verified)).await;
+        claude
+            .warm(None, "Chat".into(), false, Some(verified))
+            .await;
         claude.set_test_program(Some(cleanup_cli(dir.path(), blank_result())));
         let request = TextRequest {
             model: None,
@@ -1680,7 +1713,7 @@ pub(crate) mod tests {
         let settings = Settings::open(crate::config::Home::at(dir.path())).unwrap();
         let claude = Arc::new(ClaudeCode::new(Arc::new(settings)));
         claude.set_test_program(Some(cleanup_cli(dir.path(), blank_result())));
-        claude.warm(None, "Email".into(), None).await;
+        claude.warm(None, "Email".into(), false, None).await;
         let email = claude
             .warm
             .lock()
@@ -1716,7 +1749,7 @@ pub(crate) mod tests {
         let claude = Arc::new(ClaudeCode::new(settings));
         let original = file_stamp(&fake).unwrap();
         claude.set_test_program(Some(fake));
-        claude.warm(None, "Chat".into(), None).await;
+        claude.warm(None, "Chat".into(), false, None).await;
         let waiting = async || {
             let slot = claude.warm.lock().await;
             let warm = slot.as_ref().unwrap();
@@ -1724,7 +1757,12 @@ pub(crate) mod tests {
         };
         let first = waiting().await;
         claude
-            .warm(None, "Chat".into(), Some(("unknown".into(), original)))
+            .warm(
+                None,
+                "Chat".into(),
+                false,
+                Some(("unknown".into(), original)),
+            )
             .await;
         assert_eq!(waiting().await, first);
         assert!(!claude.warm.lock().await.as_ref().unwrap().blank_pending);
@@ -1732,20 +1770,26 @@ pub(crate) mod tests {
         // An external update verified a new executable, but the waiting
         // process still runs the old one.
         let next = cleanup_cli(dir.path(), blank_result());
-        let verified = (LOCAL_BLANK_VERSION.to_owned(), file_stamp(&next).unwrap());
+        let verified = ("2.1.347".to_owned(), file_stamp(&next).unwrap());
         claude.set_test_program(Some(next));
-        claude.warm(None, "Chat".into(), Some(verified)).await;
+        claude
+            .warm(None, "Chat".into(), false, Some(verified))
+            .await;
         assert_eq!(waiting().await, first);
         assert!(!claude.warm.lock().await.as_ref().unwrap().blank_pending);
 
-        claude.warm(None, "Email".into(), None).await;
+        claude.warm(None, "Email".into(), false, None).await;
         let previous = claude.purpose(None, "Chat".into());
         let turn = claude.warm_turn.load(Ordering::SeqCst);
         claude
             .prepare(previous.clone(), turn, Preparation::AfterReply)
             .await;
         assert_eq!(waiting().await.1.instructions, "Email");
+        claude.warm(None, "Write".into(), true, None).await;
+        assert!(claude.warm_form.lock().await.is_some());
+        assert_eq!(waiting().await.1.instructions, "Email");
         claude.stop_warm().await;
+        assert!(claude.warm_form.lock().await.is_none());
         claude
             .prepare(previous, turn, Preparation::AfterReply)
             .await;
@@ -1947,7 +1991,7 @@ pub(crate) mod tests {
         let settings = Settings::open(crate::config::Home::at(dir.path())).unwrap();
         let claude = Arc::new(ClaudeCode::new(Arc::new(settings)));
         claude.set_test_program(Some(cleanup_cli(dir.path(), blank_result())));
-        claude.warm(None, "Chat".into(), None).await;
+        claude.warm(None, "Chat".into(), false, None).await;
         let waiting = claude
             .warm
             .lock()
@@ -1961,6 +2005,9 @@ pub(crate) mod tests {
         let log = dir.path().join("arguments");
         let reply = r#"{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"status":"write","text":"Hi there"},"usage":{"input_tokens":3,"output_tokens":2}}"#;
         claude.set_test_program(Some(form_cli(dir.path(), reply, &log)));
+        claude.warm(None, "Chat".into(), true, None).await;
+        // Only the prepared form process can answer now.
+        claude.set_test_program(None);
         let request = TextRequest {
             model: None,
             instructions: "Chat".into(),
@@ -1976,6 +2023,7 @@ pub(crate) mod tests {
         assert!(arguments.contains("--json-schema"), "{arguments}");
         assert!(arguments.contains("cannot_apply"), "{arguments}");
         assert!(arguments.contains("--tools"), "{arguments}");
+        assert!(claude.warm_form.lock().await.is_none());
         // The cleanup process still waits, and nothing took its place.
         let slot = claude.warm.lock().await;
         assert_eq!(slot.as_ref().unwrap().process._instructions, waiting);

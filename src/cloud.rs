@@ -372,10 +372,50 @@ fn client() -> Result<reqwest::Client> {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
+        .pool_idle_timeout(Duration::from_secs(600))
+        .tcp_keepalive(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| failed())?;
     Ok(CLIENT.get_or_init(|| http).clone())
+}
+
+/// Open the same connection the result will use. HEAD can return an error
+/// and still leave a usable connection. Never read a key or send model input.
+pub async fn warm(settings: &Settings, id: &str) {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static LAST: Mutex<Option<(&'static str, Instant)>> = Mutex::new(None);
+    let config = settings.get();
+    let Some(url) = warm_url(&config, id) else {
+        return;
+    };
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|(site, at)| site == url && at.elapsed() < Duration::from_secs(30)) {
+            return;
+        }
+        *last = Some((url, Instant::now()));
+    }
+    if let Ok(http) = client() {
+        preconnect(&http, url).await;
+    }
+}
+
+async fn preconnect(http: &reqwest::Client, url: &str) {
+    let _ = http.head(url).timeout(Duration::from_secs(4)).send().await;
+}
+
+fn warm_url(config: &crate::config::Config, id: &str) -> Option<&'static str> {
+    if config.cleanup.as_ref()?.provider != id || !config.cloud.stored.iter().any(|key| key == id) {
+        return None;
+    }
+    match id {
+        OPENAI => Some("https://api.openai.com/v1/models"),
+        CLAUDE => Some("https://api.anthropic.com/v1/models"),
+        GEMINI => Some("https://generativelanguage.googleapis.com/v1beta/models"),
+        _ => None,
+    }
 }
 
 async fn send(request: reqwest::RequestBuilder) -> Result<Value> {
@@ -767,6 +807,81 @@ mod tests {
                     .is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn preconnection_uses_no_credentials_and_reuses_the_socket_even_after_a_405() {
+        use axum::{
+            extract::ConnectInfo,
+            http::{HeaderMap, Method, StatusCode},
+            routing::any,
+            Router,
+        };
+        use std::net::SocketAddr;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/models", listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().route(
+            "/models",
+            any(
+                move |ConnectInfo(addr): ConnectInfo<SocketAddr>,
+                      method: Method,
+                      headers: HeaderMap,
+                      body: String| async move {
+                    tx.send((addr, method, headers, body)).unwrap();
+                    StatusCode::METHOD_NOT_ALLOWED
+                },
+            ),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        preconnect(&http, &url).await;
+        http.post(&url).send().await.unwrap();
+        let (first, method, headers, body) = rx.try_recv().unwrap();
+        let (second, ..) = rx.try_recv().unwrap();
+        task.abort();
+        assert_eq!(first, second);
+        assert_eq!(method, Method::HEAD);
+        assert!(body.is_empty());
+        for name in ["authorization", "x-api-key", "x-goog-api-key", "cookie"] {
+            assert!(!headers.contains_key(name));
+        }
+    }
+
+    #[test]
+    fn preconnect_only_visits_a_selected_configured_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Settings::open(crate::config::Home::at(dir.path()))
+            .unwrap()
+            .get();
+        for (id, expected) in [
+            (OPENAI, "api.openai.com"),
+            (CLAUDE, "api.anthropic.com"),
+            (GEMINI, "generativelanguage.googleapis.com"),
+        ] {
+            cfg.cloud.stored.clear();
+            cfg.cleanup = Some(crate::config::CleanupChoice {
+                provider: id.into(),
+                model: None,
+            });
+            assert_eq!(warm_url(&cfg, id), None);
+            cfg.cloud.stored = APIS.iter().map(|id| (*id).to_string()).collect();
+            let url = reqwest::Url::parse(warm_url(&cfg, id).unwrap()).unwrap();
+            assert_eq!(url.scheme(), "https");
+            assert_eq!(url.host_str(), Some(expected));
+            assert!(url.query().is_none());
+            for other in APIS.into_iter().filter(|other| *other != id) {
+                assert_eq!(warm_url(&cfg, other), None);
+            }
+        }
+        assert_eq!(warm_url(&cfg, "https://example.com"), None);
     }
 
     #[test]

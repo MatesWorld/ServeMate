@@ -877,6 +877,7 @@ async fn antigravity_dictate(
 /// `keep_warm` it only keeps a loaded one quick to answer.
 async fn warm(
     State(server): State<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
     Json(mut request): Json<WarmRequest>,
 ) -> StatusCode {
     if request.provider == SPEECH {
@@ -888,6 +889,12 @@ async fn warm(
             }
             Some(model) => server.prepare_speech(&model),
             None => {}
+        }
+    } else if cloud::APIS.contains(&request.provider.as_str()) {
+        if request.preconnect && server.spends_credits(&caller) {
+            tokio::spawn(async move {
+                cloud::warm(&server.settings, &request.provider).await;
+            });
         }
     } else {
         // Apply the owner's overrides exactly as for the final text request.

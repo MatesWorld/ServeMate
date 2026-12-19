@@ -64,12 +64,7 @@ impl Codex {
         let mut status = status_for(known);
         let config = self.settings.get().cloud;
         if status.ready {
-            let selected = config.codex_model.as_deref().unwrap_or(MODEL);
-            if let Some(model) = status
-                .models
-                .iter()
-                .find(|m| m.id == selected)
-                .or(status.models.first())
+            if let Some(model) = offered_model(&status.models, None, config.codex_model.as_deref())
             {
                 status.default_model = Some(model.id.clone());
                 status.effort = Some(config.effort_for(ID, model));
@@ -188,23 +183,29 @@ impl Codex {
     }
 
     pub async fn generate(&self, request: TextRequest) -> Result<super::GeneratedText, TextError> {
-        let status = self.status().await;
-        let model = request
-            .model
-            .as_deref()
-            .filter(|m| !m.is_empty())
-            .or(status.default_model.as_deref())
-            .unwrap_or(MODEL);
-        let info = status
-            .models
-            .iter()
-            .find(|one| one.id == model)
-            .ok_or_else(|| TextError::new(Problem::UnknownModel, "Unknown Codex model"))?;
-        let effort = self.settings.get().cloud.effort_for(ID, info);
         let reply = tokio::time::timeout(Duration::from_secs(60), async {
             let started = Instant::now();
             let mut waiting = self.take_prepared().await?;
             let prepared = waiting.as_mut().is_some_and(codex::Cleaner::alive);
+            // A prepared process already queried its account and models.
+            // Without one, validate the request before starting a process.
+            let status;
+            let models = match waiting.as_ref() {
+                Some(cleaner) if prepared => cleaner.models(),
+                _ => {
+                    status = self.status().await;
+                    &status.models
+                }
+            };
+            let prefs = self.settings.get().cloud;
+            let info = offered_model(
+                models,
+                request.model.as_deref(),
+                prefs.codex_model.as_deref(),
+            )
+            .ok_or_else(|| TextError::new(Problem::UnknownModel, "Unknown Codex model"))?;
+            let effort = prefs.effort_for(ID, info);
+            let model = info.id.clone();
             let cleaner = match waiting {
                 Some(cleaner) if prepared => cleaner,
                 _ => codex::prepare_cleanup(self.settings.home()).await?,
@@ -217,7 +218,7 @@ impl Codex {
                 .clean(
                     &request.instructions,
                     &request.input,
-                    model,
+                    &model,
                     effort,
                     request.result,
                 )
@@ -245,6 +246,20 @@ impl Codex {
         }
         reply
     }
+}
+
+/// A specific request must never silently switch models. When choosing a
+/// default, allow the first available model if an old preference disappeared.
+fn offered_model<'a>(
+    models: &'a [ModelInfo],
+    requested: Option<&str>,
+    saved: Option<&str>,
+) -> Option<&'a ModelInfo> {
+    if let Some(id) = requested.filter(|id| !id.is_empty()) {
+        return models.iter().find(|m| m.id == id);
+    }
+    let selected = saved.unwrap_or(MODEL);
+    models.iter().find(|m| m.id == selected).or(models.first())
 }
 
 fn known_from_probe(probe: &Probe) -> Known {
@@ -316,6 +331,24 @@ fn status_for(known: Known) -> ProviderStatus {
 mod tests {
     use super::*;
     use crate::config::Home;
+
+    #[test]
+    fn a_prepared_session_uses_the_requested_model_or_the_same_default_as_status() {
+        let models = ["first", MODEL].map(|id| ModelInfo {
+            id: id.into(),
+            name: id.into(),
+            fast: false,
+            efforts: vec![],
+        });
+        let choose =
+            |requested, saved| offered_model(&models, requested, saved).map(|m| m.id.as_str());
+        assert_eq!(choose(None, None), Some(MODEL));
+        assert_eq!(choose(None, Some("first")), Some("first"));
+        assert_eq!(choose(Some(""), Some("retired")), Some("first"));
+        assert_eq!(choose(Some(MODEL), Some("first")), Some(MODEL));
+        assert_eq!(choose(Some("retired"), None), None);
+        assert_eq!(offered_model(&[], None, None), None);
+    }
 
     #[tokio::test]
     async fn sign_out_while_waiting_for_startup_stops_the_request() {
