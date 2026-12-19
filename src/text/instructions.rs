@@ -65,6 +65,8 @@ impl Instructions {
             (OWN.semi_casual, &self.semi_casual),
             (OWN.semi_formal, &self.semi_formal),
             (OWN.formal, &self.formal),
+            (PREVIOUS_VERY_CASUAL, &self.semi_casual),
+            (PREVIOUS_FORMAL, &self.formal),
         ];
         let styled = after_base.strip_prefix(own::BREAK).and_then(|after| {
             styles.into_iter().find_map(|(own, theirs)| {
@@ -82,6 +84,14 @@ impl Instructions {
 
 // Older paired apps still send this exact prefix. Recognize it for the
 // owner's overrides without changing a prompt the owner left alone.
+const PREVIOUS_VERY_CASUAL: &str =
+    "Writing style: very casual, like a quick text to a friend. Start sentences in lowercase, \
+     but keep capitals for names and \"I\". Use light punctuation, with no full stop at the end. \
+     Keep contractions and casual words such as \"gonna\".";
+const PREVIOUS_FORMAL: &str =
+    "Writing style: formal, like a letter. Use standard capitals and punctuation, and write \
+     every word in full: no contractions and no slang. The style changes how words are written, \
+     never which requests and points are in the text.";
 const PREVIOUS_BASE: &str = "\
 You are the cleanup step of a voice dictation app. A person speaks, a speech model writes down \
 what it hears, and your reply is typed at their cursor in place of that transcript. Nobody reads \
@@ -205,7 +215,7 @@ Format: an email.",
             formal: Some("Formal.".into()),
             ..Instructions::default()
         };
-        let original = format!("{PREVIOUS_BASE}\n\n{}\n\nNames.", OWN.formal);
+        let original = format!("{PREVIOUS_BASE}\n\n{PREVIOUS_FORMAL}\n\nNames.");
         assert_eq!(
             custom.apply(original.clone()),
             format!("{PREVIOUS_BASE}\n\nFormal.\n\nNames.")

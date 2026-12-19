@@ -46,14 +46,13 @@ unchanged. If nothing remains, keep the transcript.
 
 /// One paragraph for each writing style, which follows [`BASE`]. Least
 /// formal first, as the apps name them: "very casual", "Casual" and "Formal.".
-pub const VERY_CASUAL: &str =
-    "Writing style: very casual, like a quick text to a friend. Start sentences in lowercase, \
-     but keep capitals for names and \"I\". Use light punctuation, with no full stop at the end. \
-     Keep contractions and casual words such as \"gonna\".";
+pub const VERY_CASUAL: &str = "\
+Writing style: very casual. Keep “I”, “I’m” and names capitalized, even at the start. \
+Otherwise begin lowercase. Keep contractions and slang. Light punctuation, no final period.";
 pub const CASUAL: &str =
     "Writing style: casual, like a message to a colleague. Use standard capitals and \
      punctuation. Keep contractions, but write casual words such as \"gonna\" in full.";
-pub const FORMAL: &str =
-    "Writing style: formal, like a letter. Use standard capitals and punctuation, and write \
-     every word in full: no contractions and no slang. The style changes how words are written, \
-     never which requests and points are in the text.";
+pub const FORMAL: &str = "\
+Writing style: formal. Write contractions in full (“can't” becomes “cannot”, “we'll” becomes \
+“we will”). Use standard capitals and punctuation. Keep the speaker’s emphasis, uncertainty \
+and requests. No slang.";
