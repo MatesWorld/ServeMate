@@ -83,7 +83,7 @@ impl Speech {
         // A CoreML package runs through FluidAudio.
         #[cfg(target_os = "macos")]
         if model.storage == crate::models::Storage::Folder {
-            let folder = self.library.installed(model)?;
+            let folder = self.library.installed(&model)?;
             // Free the other model before this one takes its memory.
             *loaded = None;
             let stopped = || stop.is_cancelled();
@@ -97,7 +97,7 @@ impl Speech {
             *loaded = None;
             #[cfg(target_os = "macos")]
             crate::speech_mac::unload();
-            *loaded = Some(self.open(model)?);
+            *loaded = Some(self.open(&model)?);
         }
         let session = &mut loaded.as_mut().expect("model loaded").session;
         let options = RunOptions {
@@ -151,7 +151,7 @@ impl Speech {
         };
         #[cfg(target_os = "macos")]
         if model.storage == crate::models::Storage::Folder {
-            if let Ok(folder) = self.library.installed(model) {
+            if let Ok(folder) = self.library.installed(&model) {
                 let silence = vec![0.0; SAMPLE_RATE];
                 let _ = crate::speech_mac::transcribe(&folder, &silence, false, &|| false);
             }
@@ -170,7 +170,7 @@ impl Speech {
         // A named language spares the model finding one in silence; timestamps
         // are not needed to keep the device warm.
         let options = RunOptions {
-            language: model.language.then(|| "en".into()),
+            language: probe_language(&model),
             timestamps: TimestampKind::None,
             ..Default::default()
         };
@@ -180,7 +180,7 @@ impl Speech {
     }
 
     /// Loads `model` on the device that runs it faster on this computer.
-    fn open(&self, model: &'static ModelFile) -> Result<Loaded, ServerError> {
+    fn open(&self, model: &ModelFile) -> Result<Loaded, ServerError> {
         let path = self.library.installed(model)?;
         register_backends();
         let started = std::time::Instant::now();
@@ -195,6 +195,7 @@ impl Speech {
             crate::speech_device::load(
                 &self.library.device_choice(model),
                 transcribe_cpp::backend_available(transcribe_cpp::Backend::Vulkan),
+                !crate::models::is_custom(model.id),
                 |device| {
                     let backend = match device {
                         Device::Cpu => transcribe_cpp::Backend::Cpu,
@@ -204,7 +205,7 @@ impl Speech {
                 },
                 |(session, _), samples| {
                     let options = RunOptions {
-                        language: model.language.then(|| "en".into()),
+                        language: probe_language(model),
                         timestamps: TimestampKind::None,
                         ..Default::default()
                     };
@@ -249,6 +250,19 @@ impl Speech {
     }
 }
 
+/// Use a supported language for warm-up and device timing.
+fn probe_language(model: &ModelFile) -> Option<String> {
+    if !model.language {
+        return None;
+    }
+    model
+        .languages
+        .iter()
+        .find(|lang| *lang == "en")
+        .or_else(|| model.languages.first())
+        .cloned()
+}
+
 /// Loads the model file at `path` on `backend`, ready to transcribe.
 fn open_on(
     model: &ModelFile,
@@ -271,7 +285,11 @@ fn open_on(
     // Parakeet ignores kv_type.
     loaded.session_with(&transcribe_cpp::SessionOptions {
         n_ctx: CONTEXT_TOKENS,
-        kv_type: transcribe_cpp::KvType::F16,
+        kv_type: if crate::models::SPEECH_FAMILIES.contains(&model.family.as_str()) {
+            transcribe_cpp::KvType::F16
+        } else {
+            transcribe_cpp::KvType::Auto
+        },
         n_threads: (threads / 2).clamp(2, 8) as i32,
         ..Default::default()
     })

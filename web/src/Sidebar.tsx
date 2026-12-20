@@ -124,6 +124,10 @@ function settings(section: Section, status: Status) {
           label: "Downloaded models",
           keywords: "on this computer local manage library",
         },
+        {
+          label: "Custom models",
+          keywords: "add a model import GGUF Hugging Face local file speech cleanup",
+        },
         ...Array.from(
           new Set(
             status.text

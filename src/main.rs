@@ -19,7 +19,7 @@ mod problem;
 mod recording;
 mod server;
 mod speech;
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(test, not(target_os = "macos")))]
 mod speech_device;
 #[cfg(target_os = "macos")]
 mod speech_mac;
@@ -219,6 +219,7 @@ async fn serve(
     let config = settings.get();
     let home = settings.home().clone();
     let server = server::Server::new(settings);
+    server.library.discard_interrupted_imports();
     server.move_off_retired_models();
     if models::app_managed() {
         server.library.remove_unlisted();

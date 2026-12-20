@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::cloud;
 use crate::config::{is_language_code, same, CleanupChoice, Effort};
 use crate::devices::{DeviceKind, Refused};
-use crate::models::ModelKind;
+use crate::models::{is_custom, ModelKind};
 use crate::network;
 use crate::problem::{Problem, ServerError};
 use crate::server::{PairingCode, Server, Status};
@@ -69,6 +69,11 @@ pub fn router(server: Arc<Server>) -> Router {
             post(start_pairing).delete(cancel_pairing),
         )
         .route("/v1/connection", get(connection))
+        .route("/v1/import", post(import_model))
+        .route(
+            "/v1/import/file",
+            post(import_file).layer(DefaultBodyLimit::disable()),
+        )
         .route("/v1/qr", post(qr))
         .route("/v1/stop", post(stop))
         .route("/v1/unload", post(unload))
@@ -884,6 +889,9 @@ async fn warm(
     Extension(caller): Extension<Caller>,
     Json(mut request): Json<WarmRequest>,
 ) -> StatusCode {
+    if request.model.as_deref().is_some_and(is_custom) && caller != Caller::Owner {
+        return StatusCode::FORBIDDEN;
+    }
     if request.provider == SPEECH {
         let model = request.model.or_else(|| server.settings.get().speech_model);
         match model {
@@ -920,10 +928,56 @@ async fn unload(State(server): State<Arc<Server>>) -> StatusCode {
     StatusCode::ACCEPTED
 }
 
+async fn import_model(
+    State(server): State<Arc<Server>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<crate::models::ImportLocation>,
+) -> Result<Json<crate::models::Imported>, Failure> {
+    import(
+        &server,
+        peer,
+        &headers,
+        crate::models::Import::Location(request),
+    )
+    .await
+}
+
+async fn import_file(
+    State(server): State<Arc<Server>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+    form: axum::extract::Multipart,
+) -> Result<Json<crate::models::Imported>, Failure> {
+    import(&server, peer, &headers, crate::models::Import::Upload(form)).await
+}
+
+async fn import(
+    server: &Server,
+    peer: SocketAddr,
+    headers: &axum::http::HeaderMap,
+    source: crate::models::Import,
+) -> Result<Json<crate::models::Imported>, Failure> {
+    this_computer_only(peer, headers)?;
+    if keyed_caller(server, headers) != Some(Caller::Owner) {
+        return Err(not_the_owner());
+    }
+    server
+        .library
+        .import(source, &server.text.local)
+        .await
+        .map(Json)
+        .map_err(|e| Failure::new(StatusCode::BAD_REQUEST, "import_failed", &e.to_string()))
+}
+
 async fn transcribe(
     State(server): State<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
     Json(request): Json<SpeechRequest>,
 ) -> Result<Json<transcribe_cpp::Transcript>, Failure> {
+    if is_custom(&request.model) && caller != Caller::Owner {
+        return Err(not_the_owner());
+    }
     /// Stops the decode when the request is dropped: its sender went away,
     /// as an app does when a dictation is cancelled.
     struct StopWhenDropped(transcribe_cpp::CancelToken);
@@ -947,23 +1001,35 @@ async fn transcribe(
 
 async fn complete_text(
     State(server): State<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
     Json(request): Json<CompletionRequest>,
 ) -> Result<Json<Completion>, Failure> {
+    if is_custom(&request.model) && caller != Caller::Owner {
+        return Err(not_the_owner());
+    }
     Ok(Json(server.text.local.complete(request).await?))
 }
 
 async fn download_model(
     State(server): State<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Failure> {
+    if is_custom(&id) && caller != Caller::Owner {
+        return Err(not_the_owner());
+    }
     server.library.start_download(&id)?;
     Ok(StatusCode::ACCEPTED)
 }
 
 async fn remove_model(
     State(server): State<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, Failure> {
+    if is_custom(&id) && caller != Caller::Owner {
+        return Err(not_the_owner());
+    }
     server.remove_model(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -972,8 +1038,12 @@ async fn remove_model(
 /// once its Undo has passed. The reply says whether the model was removed.
 async fn remove_unused_model(
     State(server): State<Arc<Server>>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, Failure> {
+    if is_custom(&id) && caller != Caller::Owner {
+        return Err(not_the_owner());
+    }
     let removed = server.remove_unused_model(&id).await?;
     Ok(Json(serde_json::json!({ "removed": removed })))
 }
@@ -1063,7 +1133,10 @@ async fn change_settings(
         .cloud
         .as_ref()
         .is_some_and(|cloud| !cloud.only_local_speech());
-    if ((paid || paid_speech) && !spends)
+    if ((change.cleanup_model.as_deref().is_some_and(is_custom)
+        || change.speech_model.as_deref().is_some_and(is_custom))
+        && caller != Caller::Owner)
+        || ((paid || paid_speech) && !spends)
         || ((change.instructions.is_some() || change.claude_fast.is_some())
             && caller != Caller::Owner)
     {
@@ -1794,6 +1867,82 @@ mod tests {
             elsewhere,
             &request(Some("127.0.0.1:47800"), None)
         ));
+    }
+
+    #[tokio::test]
+    async fn browser_import_streams_only_for_the_local_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path());
+        let key = server.settings.get().key;
+        for (peer, authorized, expected) in [
+            (ELSEWHERE, true, StatusCode::FORBIDDEN),
+            (HERE, false, StatusCode::FORBIDDEN),
+            (HERE, true, StatusCode::BAD_REQUEST),
+        ] {
+            // Larger than axum's default 2 MiB. An invalid header must get as
+            // far as model validation, and leave neither an entry nor a file.
+            let mut body = b"--test\r\nContent-Disposition: form-data; name=\"instructions\"\r\n\r\nKeep names\r\n--test\r\nContent-Disposition: form-data; name=\"model\"; filename=\"local.gguf\"\r\n\r\n".to_vec();
+            body.resize(3 * 1024 * 1024, 0);
+            body.extend_from_slice(b"\r\n--test--\r\n");
+            let mut request = axum::http::Request::post("/v1/import/file")
+                .header(header::HOST, "127.0.0.1:47800")
+                .header(header::ORIGIN, "http://127.0.0.1:47800")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test");
+            if authorized {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
+            }
+            let mut request = request.body(Body::from(body)).unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+            let response = router(server.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::BAD_REQUEST {
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(error["error"]["message"], "Invalid GGUF header.");
+            }
+        }
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("custom-models"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn paired_devices_cannot_import_or_request_local_custom_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path());
+        let (_, key) = add_device(&server, "Phone").await;
+        for (method, path, body) in [
+            ("POST", "/v1/models/custom-example", ""),
+            ("POST", "/v1/import", r#"{"repository":"owner/repo"}"#),
+            (
+                "POST",
+                "/v1/speech",
+                r#"{"model":"custom-example","audio":"AAAA"}"#,
+            ),
+            (
+                "PUT",
+                "/v1/settings",
+                r#"{"speech_model":"custom-example"}"#,
+            ),
+            (
+                "PUT",
+                "/v1/settings",
+                r#"{"cleanup_provider":"local","cleanup_model":"custom-example"}"#,
+            ),
+            (
+                "POST",
+                "/v1/completions",
+                r#"{"model":"custom-example","prompt":"hello","max_tokens":5}"#,
+            ),
+        ] {
+            let (status, _) = call(&server, method, path, Some(&key), ELSEWHERE, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
     }
 
     #[tokio::test]

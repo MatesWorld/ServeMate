@@ -43,6 +43,7 @@ import {
 } from "@/components/shared/ModelDropdown";
 import { Group, Picker, Row } from "@/components/shared/SettingsRows";
 import { Window } from "./parts";
+import { ImportModel } from "./ImportModel";
 import {
   change,
   changeApp,
@@ -229,6 +230,7 @@ export function ModelLibrary({
             Manage
           </Button>
         </Row>
+        <ImportModel />
       </Group>
       {groups.length > 0 && (
         <Group title="AI plans">

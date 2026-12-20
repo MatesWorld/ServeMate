@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["ws", "multipart"] }
 tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native-sync-persistent", "vendored"] }
 base64 = "0.22"
@@ -36,7 +36,7 @@ rcgen = "0.13"
 reqwest = { version = "0.12", features = ["json", "stream", "multipart"] }
 # The network listener's TLS, with ring: it builds the same everywhere.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
 spake2 = "0.4"
@@ -46,6 +46,7 @@ tokio = { version = "1", features = [
   "net",
   "process",
   "io-util",
+  "fs",
   "sync",
   "time",
   "signal",

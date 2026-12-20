@@ -87,6 +87,11 @@ pub enum Finish {
 }
 
 enum Job {
+    Inspect(
+        PathBuf,
+        String,
+        oneshot::Sender<anyhow::Result<[String; 2]>>,
+    ),
     Complete {
         id: &'static str,
         path: PathBuf,
@@ -133,6 +138,16 @@ impl LocalText {
             .send(job);
     }
 
+    pub async fn inspect(
+        &self,
+        path: PathBuf,
+        instructions: String,
+    ) -> anyhow::Result<[String; 2]> {
+        let (send, reply) = oneshot::channel();
+        self.send(Job::Inspect(path, instructions, send));
+        reply.await?
+    }
+
     pub fn status(&self) -> ProviderStatus {
         let models: Vec<ModelInfo> = self
             .library
@@ -160,7 +175,10 @@ impl LocalText {
             result: false,
             account: None,
             dictation_model: None,
-            default_model: models.first().map(|model| model.id.clone()),
+            default_model: models
+                .iter()
+                .find(|m| !crate::models::is_custom(&m.id))
+                .map(|model| model.id.clone()),
             models,
             fast: false,
             fast_allowed: false,
@@ -174,7 +192,7 @@ impl LocalText {
 
     pub async fn complete(&self, request: CompletionRequest) -> Result<Completion, ServerError> {
         let model = self.library.model(&request.model, ModelKind::Text)?;
-        let path = self.library.installed(model)?;
+        let path = self.library.installed(&model)?;
         if request.prompt.is_empty() || request.max_tokens == 0 {
             return Err(ServerError::new(
                 Problem::BadRequest,
@@ -200,7 +218,7 @@ impl LocalText {
         let Ok(model) = self.library.model(model, ModelKind::Text) else {
             return;
         };
-        if let Ok(path) = self.library.installed(model) {
+        if let Ok(path) = self.library.installed(&model) {
             self.send(Job::Load {
                 id: model.id,
                 path,
@@ -295,6 +313,12 @@ fn work(queue: mpsc::Receiver<Job>) {
             Job::Load { id, ref path, .. } | Job::Complete { id, ref path, .. } => {
                 (id, path.clone())
             }
+            Job::Inspect(path, instructions, reply) => {
+                let result =
+                    initialize(&mut backend).and_then(|b| inspect(b, &path, &instructions));
+                let _ = reply.send(result);
+                continue;
+            }
             // Nothing is loaded here.
             Job::Unload(_, then) => {
                 then();
@@ -336,20 +360,84 @@ fn load(
     id: &str,
     path: &std::path::Path,
 ) -> Result<LlamaModel, ServerError> {
+    let backend = initialize(backend).map_err(ServerError::upstream)?;
+    let started = Instant::now();
+    let params = LlamaModelParams::default().with_n_gpu_layers(u32::MAX);
+    let model = LlamaModel::load_from_file(backend, path, &params)
+        .map_err(|error| ServerError::upstream(format!("{id} could not be loaded: {error}")))?;
+    log::info!("{id} loaded in {:?}", started.elapsed());
+    Ok(model)
+}
+
+fn initialize(backend: &mut Option<LlamaBackend>) -> anyhow::Result<&LlamaBackend> {
     if backend.is_none() {
-        let mut started = LlamaBackend::init().map_err(|error| {
-            ServerError::upstream(format!("llama.cpp could not start: {error}"))
-        })?;
+        let mut started = LlamaBackend::init()?;
         started.void_logs();
         *backend = Some(started);
     }
-    let started = Instant::now();
-    let params = LlamaModelParams::default().with_n_gpu_layers(u32::MAX);
-    let model =
-        LlamaModel::load_from_file(backend.as_ref().expect("backend started"), path, &params)
-            .map_err(|error| ServerError::upstream(format!("{id} could not be loaded: {error}")))?;
-    log::info!("{id} loaded in {:?}", started.elapsed());
-    Ok(model)
+    Ok(backend.as_ref().expect("backend started"))
+}
+
+// Check the tensor layout and render the two sides of the turn once. No
+// weights are allocated, and an existing dictation model can stay loaded.
+fn inspect(
+    backend: &LlamaBackend,
+    path: &std::path::Path,
+    instructions: &str,
+) -> anyhow::Result<[String; 2]> {
+    use anyhow::Context;
+    use llama_cpp_2::model::LlamaChatMessage;
+    let params = LlamaModelParams::default().with_no_alloc(true);
+    let model = LlamaModel::load_from_file(backend, path, &params)
+        .context("Choose a complete GGUF text or supported speech model.")?;
+    let template = model
+        .chat_template(None)
+        .context("This GGUF has no chat template.")?;
+    let marker = "TALKMATE_TRANSCRIPT_71F42985";
+    let mut messages = Vec::new();
+    if !instructions.is_empty() {
+        messages.push(LlamaChatMessage::new("system".into(), instructions.into())?);
+    }
+    messages.push(LlamaChatMessage::new("user".into(), marker.into())?);
+    let rendered = model
+        .apply_chat_template(&template, &messages, true)
+        .context("Unsupported chat template.")?;
+    let (prefix, suffix) = rendered
+        .split_once(marker)
+        .context("The chat template omitted the transcript.")?;
+    anyhow::ensure!(
+        !suffix.contains(marker) && rendered.len() < 65536,
+        "Unsupported chat template."
+    );
+    let vocab = model.vocab();
+    let mut start = prefix.to_owned();
+    let arch = model.meta_val_str("general.architecture")?;
+    if (vocab.should_add_bos() || arch == "lfm2") && vocab.bos().0 >= 0 {
+        if let Some(bos) = vocab.text(vocab.bos()).and_then(|t| t.to_str().ok()) {
+            if !start.starts_with(bos) {
+                start.insert_str(0, bos);
+            }
+        }
+    }
+    Ok([start, reply_start(&arch, template.to_str()?, suffix)])
+}
+
+/// Some templates open a thinking block themselves. Others expose it as
+/// an option, while older Qwen templates don't advertise the switch.
+fn reply_start(arch: &str, template: &str, suffix: &str) -> String {
+    let mut end = suffix.to_owned();
+    if !end.contains("</think>") {
+        if end.trim_end().ends_with("<think>") {
+            end.push_str("\n</think>\n\n");
+        } else if matches!(
+            arch,
+            "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "smollm3"
+        ) || (template.contains("enable_thinking") && template.contains("<think>"))
+        {
+            end.push_str("<think>\n\n</think>\n\n");
+        }
+    }
+    end
 }
 
 /// Runs the jobs for the loaded model `id`, `first` and then the queue's,
@@ -378,12 +466,24 @@ fn serve(
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Next::Closed,
                 }
             }
+            // An imported model may be several GB. Release the weights too
+            // after five idle minutes, keeping fast reuse for back-to-back turns.
+            None if crate::models::is_custom(id) => {
+                match queue.recv_timeout(Duration::from_secs(300)) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => return Next::Unloaded(Box::new(|| {})),
+                    Err(_) => return Next::Closed,
+                }
+            }
             None => match queue.recv() {
                 Ok(job) => job,
                 Err(_) => return Next::Closed,
             },
         };
         match job {
+            Job::Inspect(path, instructions, reply) => {
+                let _ = reply.send(inspect(backend, &path, &instructions));
+            }
             Job::Unload(other, then) if other.is_none_or(|other| other == id) => {
                 return Next::Unloaded(then)
             }
@@ -702,7 +802,8 @@ fn generate<'a>(
             break Finish::Stop;
         }
         drafter.observe(token);
-        bytes.extend(vocab.token_to_piece(token, false, None));
+        // Keep control markers visible to the client's output checks.
+        bytes.extend(vocab.token_to_piece(token, crate::models::is_custom(&request.model), None));
         if let Some(end) = first_stop(&bytes, &request.stop) {
             bytes.truncate(end);
             break Finish::Stop;
@@ -872,6 +973,16 @@ fn first_stop(bytes: &[u8], stops: &[String]) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::config::Home;
+
+    #[test]
+    fn imported_templates_close_thinking_exactly_once() {
+        let closed = "<think>\n\n</think>\n\n";
+        assert_eq!(reply_start("qwen35", "", ""), closed);
+        assert_eq!(reply_start("new", "enable_thinking <think>", ""), closed);
+        assert_eq!(reply_start("new", "", "<think>\n"), closed);
+        assert_eq!(reply_start("qwen3moe", "", closed), closed);
+        assert_eq!(reply_start("lfm2", "preserve_thinking <think>", ""), "");
+    }
 
     #[test]
     fn session_capacity_starts_at_512_and_grows_in_256_steps() {

@@ -65,6 +65,7 @@ impl Choice {
 pub fn load<E>(
     choice_file: &Path,
     gpu_available: bool,
+    verify_english: bool,
     open: impl Fn(Device) -> Result<E>,
     decode: impl Fn(&mut E, &[f32]) -> Result<String>,
 ) -> Result<E> {
@@ -78,8 +79,10 @@ pub fn load<E>(
             write_choice(choice_file, Choice::Device(Device::Cpu));
             open(Device::Cpu)
         }
-        Some(Choice::Testing { attempts }) => test(choice_file, attempts + 1, open, decode),
-        None => test(choice_file, 1, open, decode),
+        Some(Choice::Testing { attempts }) => {
+            test(choice_file, attempts + 1, verify_english, open, decode)
+        }
+        None => test(choice_file, 1, verify_english, open, decode),
     }
 }
 
@@ -102,6 +105,7 @@ fn open_with_fallback<E>(open: &impl Fn(Device) -> Result<E>, device: Device) ->
 fn test<E>(
     choice_file: &Path,
     attempts: u8,
+    verify_english: bool,
     open: impl Fn(Device) -> Result<E>,
     decode: impl Fn(&mut E, &[f32]) -> Result<String>,
 ) -> Result<E> {
@@ -109,7 +113,7 @@ fn test<E>(
     write_choice(choice_file, Choice::Testing { attempts });
 
     let gpu_time = match open(Device::Gpu) {
-        Ok(mut gpu) => match measure(|samples| decode(&mut gpu, samples)) {
+        Ok(mut gpu) => match measure(verify_english, |samples| decode(&mut gpu, samples)) {
             Ok(times) => Some(times),
             Err(error) => {
                 log::warn!(
@@ -141,7 +145,7 @@ fn test<E>(
         write_choice(choice_file, Choice::Device(Device::Cpu));
         return Ok(cpu);
     };
-    let use_gpu = match measure(|samples| decode(&mut cpu, samples)) {
+    let use_gpu = match measure(verify_english, |samples| decode(&mut cpu, samples)) {
         Ok(cpu_time) => {
             let use_gpu = gpu_wins(&cpu_time, &gpu_time);
             log::info!(
@@ -247,7 +251,10 @@ fn check_transcript(text: &str, clip: &Clip) -> Result<()> {
 
 /// Warms each length, then takes three interleaved measurements. The median
 /// reduces the influence of one busy moment without making the test longer.
-fn measure(mut decode: impl FnMut(&[f32]) -> Result<String>) -> Result<[Duration; 3]> {
+fn measure(
+    verify_english: bool,
+    mut decode: impl FnMut(&[f32]) -> Result<String>,
+) -> Result<[Duration; 3]> {
     let started = Instant::now();
     let audio = CLIPS
         .iter()
@@ -261,7 +268,11 @@ fn measure(mut decode: impl FnMut(&[f32]) -> Result<String>) -> Result<[Duration
         let start = Instant::now();
         let text = decode(&audio[index])?;
         let elapsed = start.elapsed();
-        check_transcript(&text, &CLIPS[index])?;
+        // A community model may speak no English. Its timings still
+        // count if the decode succeeded.
+        if verify_english {
+            check_transcript(&text, &CLIPS[index])?;
+        }
         ensure!(
             started.elapsed() < MEASUREMENT_BUDGET,
             "the device test took too long"
@@ -303,6 +314,7 @@ mod tests {
         let opened = Cell::new(None);
         load(
             choice_file,
+            true,
             true,
             |device| {
                 opened.set(Some(device));
@@ -363,7 +375,7 @@ mod tests {
     #[test]
     fn each_length_is_warmed_then_measured_three_times_and_must_be_understood() {
         let mut calls = [0; 3];
-        measure(|audio| {
+        measure(true, |audio| {
             let index = match audio.len() {
                 0..48_000 => 0,
                 48_000..112_000 => 1,
@@ -374,7 +386,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, [4; 3]);
-        assert!(measure(|_| Ok(String::new())).is_err());
+        assert!(measure(true, |_| Ok(String::new())).is_err());
+        assert!(measure(false, |_| Ok("こんにちは".into())).is_ok());
+        assert!(measure(false, |_| anyhow::bail!("failed decode")).is_err());
         assert!(check_transcript("Where's my brother now?", &CLIPS[0]).is_ok());
         assert!(check_transcript("unrelated repeated words", &CLIPS[0]).is_err());
     }

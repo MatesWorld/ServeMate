@@ -110,6 +110,8 @@ pub struct ModelFile {
     /// Text: whether the model writes in the style it is asked for.
     #[serde(default)]
     pub writing_style: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<[String; 2]>,
     /// The name of the model's file, or of its folder.
     #[serde(skip_serializing)]
     file: String,
@@ -276,7 +278,7 @@ pub struct Catalogue {
     pub version: u32,
     pub speech_default: SpeechDefault,
     /// Every model listed that runs here, including deprecated models.
-    models: Vec<ModelFile>,
+    models: Vec<Arc<ModelFile>>,
     pub plan: PlanCard,
     claude_models: Option<serde_json::Value>,
     /// Whether this is an app-managed server's (see [`set_app_managed`]).
@@ -354,6 +356,7 @@ impl Catalogue {
         );
         if cfg!(target_os = "macos") {
             for model in &mut catalogue.models {
+                let model = Arc::get_mut(model).expect("unshared at deserialization");
                 if let Some(package) = model.coreml.take() {
                     model.file = package.folder;
                     model.url = package.url;
@@ -368,7 +371,7 @@ impl Catalogue {
 
     /// The models this server offers now, in the order a client lists them.
     pub fn offered(&self) -> impl Iterator<Item = &ModelFile> {
-        self.models.iter()
+        self.models.iter().map(Arc::as_ref)
     }
 
     /// The speech model `id`, when this server offers it.
@@ -501,7 +504,7 @@ fn kept<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<ModelId, D:
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelStatus {
     #[serde(flatten)]
-    pub model: &'static ModelFile,
+    pub model: Arc<ModelFile>,
     pub installed: bool,
     /// How far a running download is, 0.0 to 1.0.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -510,7 +513,7 @@ pub struct ModelStatus {
     pub preparing: bool,
     /// The day a deprecated model retires, as `YYYY-MM-DD`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub retires: Option<&'static str>,
+    pub retires: Option<String>,
     /// Whether the model was added in the last [`NEW_FOR_DAYS`] days.
     pub new: bool,
 }
@@ -519,7 +522,7 @@ impl std::ops::Deref for ModelStatus {
     type Target = ModelFile;
 
     fn deref(&self) -> &ModelFile {
-        self.model
+        &self.model
     }
 }
 
@@ -528,9 +531,13 @@ struct Download {
     cancelled: Arc<AtomicBool>,
 }
 
+mod custom;
+pub use custom::{is_custom, Import, ImportLocation, Imported};
+
 /// The model files on this computer.
 pub struct Library {
     directory: PathBuf,
+    custom: custom::Registry,
     downloads: Mutex<HashMap<&'static str, Download>>,
     http: reqwest::Client,
     /// Told when a download starts, moves on or ends, and when a model goes.
@@ -549,6 +556,7 @@ impl Library {
         Self {
             changes,
             directory: home.file("models"),
+            custom: custom::Registry::open(home),
             downloads: Mutex::new(HashMap::new()),
             http: reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(15))
@@ -556,6 +564,21 @@ impl Library {
                 .build()
                 .unwrap_or_default(),
         }
+    }
+
+    fn offered(&self) -> impl Iterator<Item = Arc<ModelFile>> {
+        catalogue()
+            .models
+            .iter()
+            .filter(|m| !is_custom(m.id))
+            .cloned()
+            .chain(self.custom.models())
+    }
+
+    fn find(&self, id: &str) -> Result<Arc<ModelFile>, ServerError> {
+        self.offered()
+            .find(|model| model.id == id)
+            .ok_or_else(|| unknown(id))
     }
 
     /// Removes everything in the models folder that no model of the
@@ -588,8 +611,8 @@ impl Library {
     }
 
     /// The model of `kind` named `id`.
-    pub fn model(&self, id: &str, kind: ModelKind) -> Result<&'static ModelFile, ServerError> {
-        find(id)
+    pub fn model(&self, id: &str, kind: ModelKind) -> Result<Arc<ModelFile>, ServerError> {
+        self.find(id)
             .ok()
             .filter(|model| model.kind == kind)
             .ok_or_else(|| unknown(id))
@@ -609,6 +632,9 @@ impl Library {
     }
 
     fn path(&self, model: &ModelFile) -> PathBuf {
+        if is_custom(model.id) {
+            return self.custom.path(model.id);
+        }
         self.directory.join(&model.file)
     }
 
@@ -622,6 +648,9 @@ impl Library {
     /// A small file kept beside `model`'s file. A download in progress is
     /// kept there too, as the model is: a file or a folder.
     fn note(&self, model: &ModelFile, kind: &str) -> PathBuf {
+        if is_custom(model.id) {
+            return self.custom.path(model.id).with_extension(kind);
+        }
         self.directory.join(format!("{}.{kind}", model.file))
     }
 
@@ -636,18 +665,17 @@ impl Library {
         let catalogue = catalogue();
         let app_managed = catalogue.app_managed;
         let since = (!app_managed).then(|| day(NEW_FOR_DAYS));
-        catalogue
-            .offered()
+        self.offered()
             .map(|model| ModelStatus {
-                model,
-                installed: model.storage.holds(&self.path(model)),
+                installed: model.storage.holds(&self.path(&model)),
                 downloading: downloads.get(model.id).map(|download| download.progress),
                 preparing: false,
-                retires: model.retires.as_deref().filter(|_| !app_managed),
+                retires: model.retires.clone().filter(|_| !app_managed),
                 new: since
                     .as_deref()
                     .zip(model.added.as_deref())
                     .is_some_and(|(since, added)| added > since),
+                model,
             })
             .collect()
     }
@@ -655,9 +683,12 @@ impl Library {
     /// Starts downloading a model; `statuses` reports how far it is. Nothing
     /// happens when it is installed or already downloading.
     pub fn start_download(self: &Arc<Self>, id: &str) -> Result<(), ServerError> {
-        let model = find(id)?;
-        if model.storage.holds(&self.path(model)) {
+        let model = self.find(id)?;
+        if model.storage.holds(&self.path(&model)) {
             return Ok(());
+        }
+        if is_custom(id) {
+            return Err(unknown(id));
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         {
@@ -676,8 +707,8 @@ impl Library {
         self.changes.tell();
         let library = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err(error) = library.fetch(model, &cancelled).await {
-                let _ = model.storage.remove(&library.partial(model));
+            if let Err(error) = library.fetch(&model, &cancelled).await {
+                let _ = model.storage.remove(&library.partial(&model));
                 if !cancelled.load(Ordering::Relaxed) {
                     log::warn!("{} could not be downloaded: {error:#}", model.name);
                 }
@@ -692,7 +723,7 @@ impl Library {
         Ok(())
     }
 
-    async fn fetch(&self, model: &'static ModelFile, cancelled: &AtomicBool) -> anyhow::Result<()> {
+    async fn fetch(&self, model: &ModelFile, cancelled: &AtomicBool) -> anyhow::Result<()> {
         use anyhow::Context;
         use std::io::Write;
 
@@ -756,7 +787,7 @@ impl Library {
     /// Removes a model's file or folder, and stops its download if one is
     /// running. The caller unloads the model first.
     pub fn remove(&self, id: &str) -> Result<(), ServerError> {
-        let model = find(id)?;
+        let model = self.find(id)?;
         if let Some(download) = self
             .downloads
             .lock()
@@ -765,22 +796,20 @@ impl Library {
         {
             download.cancelled.store(true, Ordering::Relaxed);
         }
-        let _ = std::fs::remove_file(self.note(model, "device"));
+        if is_custom(id) {
+            self.custom.remove(id)?;
+            self.changes.tell();
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(self.note(&model, "device"));
         self.changes.tell();
-        match model.storage.remove(&self.path(model)) {
+        match model.storage.remove(&self.path(&model)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(
                 ServerError::upstream(format!("{} could not be removed: {error}", model.name)),
             ),
             _ => Ok(()),
         }
     }
-}
-
-fn find(id: &str) -> Result<&'static ModelFile, ServerError> {
-    catalogue()
-        .offered()
-        .find(|model| model.id == id)
-        .ok_or_else(|| unknown(id))
 }
 
 fn unknown(id: &str) -> ServerError {
@@ -828,7 +857,7 @@ mod tests {
         // Nothing is downloaded in an empty home.
         let model = library.model("s1_mini", ModelKind::Text).unwrap();
         assert_eq!(
-            library.installed(model).unwrap_err().problem,
+            library.installed(&model).unwrap_err().problem,
             Problem::NotInstalled
         );
         assert!(library.statuses().iter().all(|model| !model.installed));
@@ -847,9 +876,9 @@ mod tests {
         // A folder at a file's place is not the model, and stays.
         let model = library.model("s1_mini", ModelKind::Text).unwrap();
         assert_eq!(model.storage, Storage::File);
-        let place = library.path(model);
+        let place = library.path(&model);
         std::fs::create_dir_all(place.join("kept")).unwrap();
-        assert!(!installed("s1_mini") && library.installed(model).is_err());
+        assert!(!installed("s1_mini") && library.installed(&model).is_err());
         library.remove("s1_mini").unwrap();
         assert!(place.join("kept").is_dir());
         // The file is the model, and goes.
@@ -863,7 +892,7 @@ mod tests {
         let model = library
             .model("fluid_speech_pro", ModelKind::Speech)
             .unwrap();
-        let place = library.path(model);
+        let place = library.path(&model);
         if cfg!(target_os = "macos") {
             assert_eq!(model.storage, Storage::Folder);
             assert!(place.ends_with("fluid-speech-pro-coreml"));
@@ -874,7 +903,7 @@ mod tests {
             assert!(place.is_file());
             std::fs::remove_file(&place).unwrap();
             std::fs::create_dir_all(place.join("Encoder.mlmodelc")).unwrap();
-            assert_eq!(library.installed(model).unwrap(), place);
+            assert_eq!(library.installed(&model).unwrap(), place);
             library.remove("fluid_speech_pro").unwrap();
             assert!(!place.exists());
         } else {
