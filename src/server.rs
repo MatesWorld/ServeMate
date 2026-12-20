@@ -15,7 +15,7 @@ use crate::changes::Changes;
 use crate::config::{CleanupChoice, Config, Settings};
 use crate::devices::{Device, Devices, CODE_LIFETIME};
 use crate::http::API_VERSION;
-use crate::models::{catalogue, Library, ModelKind, ModelStatus, PlanCard};
+use crate::models::{catalogue, is_custom, Library, ModelKind, ModelStatus, PlanCard};
 use crate::network;
 use crate::problem::{Problem, ServerError};
 use crate::speech::{Speech, SpeechRequest};
@@ -112,14 +112,14 @@ impl Server {
             let speech = config
                 .speech_model
                 .as_deref()
-                .filter(|id| catalogue.speech_model(id).is_none())
+                .filter(|id| !is_custom(id) && catalogue.speech_model(id).is_none())
                 .map(|_| catalogue.speech_default.model.as_str());
             let cleanup = config
                 .cleanup
                 .as_ref()
                 .filter(|choice| choice.provider == local::ID)
                 .and_then(|choice| choice.model.as_deref())
-                .filter(|id| catalogue.text_model(id).is_none())
+                .filter(|id| !is_custom(id) && catalogue.text_model(id).is_none())
                 .map(|_| catalogue.text_default());
             (speech, cleanup)
         };
@@ -339,7 +339,7 @@ impl Server {
         let Ok(model) = self.library.model(id, ModelKind::Speech) else {
             return;
         };
-        if self.library.installed(model).is_err() {
+        if self.library.installed(&model).is_err() {
             return;
         }
         let started = self
@@ -524,7 +524,15 @@ impl Server {
             Some(provider) => *provider = own_models,
             None => text.push(own_models),
         }
-        let cleanup = config.cleanup.map(|choice| {
+        let cleanup = config.cleanup.map(|mut choice| {
+            // An import can be missing on disk after a restart. Keep the saved choice.
+            if choice.provider == local::ID
+                && choice.model.as_deref().is_some_and(|id| {
+                    is_custom(id) && self.library.model(id, ModelKind::Text).is_err()
+                })
+            {
+                choice.model = None;
+            }
             // Not there while the chat providers have yet to say what they are.
             let provider = text.iter().find(|provider| provider.id == choice.provider);
             let model = choice
@@ -541,7 +549,9 @@ impl Server {
             CleanupStatus {
                 ready: provider.is_some_and(|provider| provider.ready)
                     && (choice.provider != local::ID
-                        || own.is_some_and(|model| self.library.installed(model).is_ok())),
+                        || own
+                            .as_ref()
+                            .is_some_and(|model| self.library.installed(model).is_ok())),
                 // Every chat provider follows a style; a model here may not.
                 writing_style: kind == ProviderKind::Chat
                     || own.is_some_and(|own| own.writing_style),
@@ -561,6 +571,13 @@ impl Server {
         for model in &mut models {
             model.preparing = preparing.contains(model.id);
         }
+        let speech = config.speech_model.map(|id| {
+            if is_custom(&id) && !models.iter().any(|m| m.id == id && m.installed) {
+                fallback_speech(&models)
+            } else {
+                id
+            }
+        });
         Status {
             name: crate::http::PROTOCOL_NAME,
             version: env!("CARGO_PKG_VERSION"),
@@ -574,7 +591,7 @@ impl Server {
             text,
             cloud: config.cloud,
             owner_api: None,
-            speech: config.speech_model,
+            speech,
             cleanup,
             writing_style: config.writing_style,
             automatic_styling: config.automatic_styling,
@@ -748,10 +765,44 @@ struct OwnerApi {
     cleanup: bool,
 }
 
+/// Prefer the catalogue default, but never send a device to download it
+/// while another installed speech model can do the work.
+fn fallback_speech(models: &[ModelStatus]) -> String {
+    let default = &catalogue().speech_default.model;
+    models
+        .iter()
+        .filter(|m| m.kind == ModelKind::Speech && m.installed && !is_custom(m.id))
+        .max_by_key(|m| m.id == default)
+        .map_or_else(|| default.clone(), |m| m.id.to_string())
+}
+
 impl Status {
     /// A paired device sees and spends the owner's API credits only once the
     /// owner allowed it. It never sees a key: the status holds none.
     pub fn for_caller(mut self, server: &Server, caller: &crate::http::Caller) -> Self {
+        if !matches!(caller, crate::http::Caller::Owner) {
+            self.models.retain(|m| !is_custom(m.id));
+            if self.speech.as_deref().is_some_and(is_custom) {
+                self.speech = Some(fallback_speech(&self.models));
+            }
+            if let Some(cleanup) = self
+                .cleanup
+                .as_mut()
+                .filter(|c| c.provider == local::ID && c.model.as_deref().is_some_and(is_custom))
+            {
+                let fallback = self
+                    .models
+                    .iter()
+                    .find(|m| m.kind == ModelKind::Text && m.installed);
+                cleanup.model = fallback.map(|model| model.id.to_string());
+                cleanup.ready = fallback.is_some();
+                cleanup.writing_style = fallback.is_some_and(|model| model.writing_style);
+            }
+            for provider in self.text.iter_mut().filter(|p| p.id == local::ID) {
+                provider.models.retain(|m| !is_custom(&m.id));
+                provider.ready = !provider.models.is_empty();
+            }
+        }
         if !server.spends_credits(caller) {
             use crate::cloud::Route;
             let speech = matches!(self.cloud.speech, Some(Route::OpenaiApi | Route::GeminiApi));
@@ -797,6 +848,31 @@ mod tests {
     use super::*;
     use crate::config::Home;
     use crate::problem::Problem;
+
+    #[test]
+    fn a_paired_device_gets_an_installed_speech_model_when_the_owner_uses_an_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new(Arc::new(Settings::open(Home::at(dir.path())).unwrap()));
+        let default = &catalogue().speech_default.model;
+        let paired = crate::http::Caller::Device("phone".into());
+        for has_default in [false, true] {
+            let mut status = server.status(vec![]);
+            status.speech = Some("custom-local".into());
+            for model in &mut status.models {
+                model.installed =
+                    model.id == "fluid_speech_pro" || (has_default && model.id == default);
+            }
+            let status = status.for_caller(&server, &paired);
+            assert_eq!(
+                status.speech.as_deref(),
+                Some(if has_default {
+                    default.as_str()
+                } else {
+                    "fluid_speech_pro"
+                })
+            );
+        }
+    }
 
     #[test]
     fn standalone_keeps_choices_even_when_a_model_is_missing() {
