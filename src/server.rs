@@ -589,10 +589,15 @@ impl Server {
             on_network: self.on_network(),
             instructions: config.instructions,
             own_instructions: &OWN,
-            addresses: network::addresses()
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
+            // Don't open a UDP route probe during local-only dictation.
+            addresses: if !cfg!(windows) || self.shares() {
+                network::addresses()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+            } else {
+                Vec::new()
+            },
         }
     }
 }
