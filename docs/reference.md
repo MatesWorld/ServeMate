@@ -299,7 +299,9 @@ For compatibility, version 2 keeps the original discovery service, pairing link 
 
 ### Models
 
-`POST /v1/text` asks a chat provider (ChatGPT, Claude Code, Antigravity). `POST /v1/completions` gives a prompt to a text model on the computer, which writes what follows it. Two things make it faster and change nothing else: `prompt` in `POST /v1/warm` is how the next prompt will start, which the model reads ahead, and `draft` is a text the reply will mostly copy.
+`POST /v1/text` asks a chat provider (ChatGPT, Claude Code, Antigravity). `POST /v1/completions` gives a prompt to a text model on the computer, which writes what follows it. A `draft` gives the model text the reply will mostly copy.
+
+To reduce the wait for a local completion, send the known start of the prompt to `POST /v1/warm`. As more words settle during dictation, send the longer prefix in `prompt`. Always send the complete final prompt to `POST /v1/completions`. The model can reuse the matching part. Reading the prompt in different batches can change the exact wording or punctuation.
 
 `POST /v1/text/result` asks a chat provider to fill in the `result` form instead of writing text: `{"result": {"status", "text", "reason"}}`, where `status` is `write`, `answer` or `cannot_apply`. It takes the same request as `POST /v1/text`, and the caller's instructions say what each status means. Only a provider whose status says `result` takes it: ChatGPT, Codex, Claude Code 2.1.205 or later, and the API providers. Each gets the form its own way, as a tool or function it must call once or as a reply held to a schema, and gives the model no other tool. A reply that is not exactly one form of the right shape fails, and the server never asks again. Antigravity cannot fill it in: its agent has no tools, and gets none.
 
