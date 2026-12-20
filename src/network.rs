@@ -76,7 +76,17 @@ const MOST_FROM_ONE_ADDRESS: usize = 8;
 /// Starts listening on `port`: on the network when the server shares, else
 /// on this computer only.
 pub async fn open(server: Arc<Server>, port: u16) -> Result<Door> {
-    Door::open(server, port, Ipv4Addr::UNSPECIFIED.into(), true).await
+    let network = (!local_only()).then_some(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    Door::open(server, port, network, true).await
+}
+
+// A new debug executable should not inherit the installed app's network
+// listener just because the same account already has paired devices.
+fn local_only() -> bool {
+    cfg!(test)
+        || (cfg!(all(windows, debug_assertions))
+            && crate::models::app_managed()
+            && crate::config::env("DEV_LAN").as_deref() != Some(std::ffi::OsStr::new("1")))
 }
 
 /// Answers requests through `door` until the server is stopped.
@@ -100,7 +110,7 @@ pub struct Door {
     tls: tokio_rustls::TlsAcceptor,
     port: u16,
     /// The address that other devices reach. Tests use this computer's own.
-    network_host: IpAddr,
+    network_host: Option<IpAddr>,
     advertises: bool,
     changes: watch::Receiver<()>,
     /// Whether the server shared when the socket was last opened.
@@ -124,12 +134,12 @@ impl Door {
     async fn open(
         server: Arc<Server>,
         port: u16,
-        network_host: IpAddr,
+        network_host: Option<IpAddr>,
         advertises: bool,
     ) -> Result<Self> {
         let mut door = Self {
             changes: server.changes.follow(),
-            shared: server.shares(),
+            shared: network_host.is_some() && server.shares(),
             tls: server.tls()?.acceptor.clone(),
             server,
             port,
@@ -160,8 +170,8 @@ impl Door {
     /// network. When the network cannot be listened on, the socket answers
     /// this computer only.
     async fn bind(&self) -> (io::Result<TcpListener>, bool) {
-        if self.shared {
-            match TcpListener::bind((self.network_host, self.port)).await {
+        if let Some(host) = self.network_host.filter(|_| self.shared) {
+            match TcpListener::bind((host, self.port)).await {
                 Ok(listener) => return (Ok(listener), true),
                 Err(error) => log::warn!("the network could not be listened on: {error}"),
             }
@@ -265,7 +275,7 @@ impl axum::serve::Listener for Door {
 
     async fn accept(&mut self) -> (Connection, Peer) {
         loop {
-            let shares = self.server.shares();
+            let shares = self.network_host.is_some() && self.server.shares();
             if shares != self.shared {
                 self.shared = shares;
                 self.reopen().await;
@@ -676,6 +686,9 @@ pub fn system() -> &'static str {
 /// This computer's address on its network, as other devices reach it. No
 /// packet is sent: the socket is only asked which address it would use.
 pub fn network_address() -> Option<IpAddr> {
+    if local_only() {
+        return None;
+    }
     let socket = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
     socket.connect(("192.0.2.1", 9)).ok()?;
     socket.local_addr().ok().map(|address| address.ip())
@@ -684,6 +697,9 @@ pub fn network_address() -> Option<IpAddr> {
 /// Every address another device may reach this computer at, the likeliest
 /// first: a computer can be on several networks (Wi-Fi, a cable, Tailscale).
 pub fn addresses() -> Vec<IpAddr> {
+    if local_only() {
+        return Vec::new();
+    }
     let mut addresses: Vec<IpAddr> = network_address().into_iter().collect();
     for interface in if_addrs::get_if_addrs().unwrap_or_default() {
         let address = interface.ip();
@@ -787,7 +803,7 @@ mod tests {
         // This computer's own address stands in for the network's, so the
         // test asks nothing of a firewall.
         let host: IpAddr = Ipv4Addr::LOCALHOST.into();
-        let door = Door::open(Arc::clone(&server), 0, host, false)
+        let door = Door::open(Arc::clone(&server), 0, Some(host), false)
             .await
             .unwrap();
         let port = door.port;
@@ -899,7 +915,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let server = sharing_server(dir.path());
         let host: IpAddr = Ipv4Addr::LOCALHOST.into();
-        let door = Door::open(Arc::clone(&server), 0, host, false)
+        let door = Door::open(Arc::clone(&server), 0, Some(host), false)
             .await
             .unwrap();
         // A connection taken as the door takes another device's.
@@ -927,7 +943,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let server = sharing_server(dir.path());
         let host: IpAddr = Ipv4Addr::LOCALHOST.into();
-        let door = Door::open(Arc::clone(&server), 0, host, false)
+        let door = Door::open(Arc::clone(&server), 0, Some(host), false)
             .await
             .unwrap();
         let remote: SocketAddr = "192.168.1.20:5000".parse().unwrap();
@@ -982,9 +998,14 @@ mod tests {
         use tokio::io::AsyncReadExt;
         let dir = tempfile::tempdir().unwrap();
         let server = sharing_server(dir.path());
-        let door = Door::open(Arc::clone(&server), 0, Ipv4Addr::LOCALHOST.into(), false)
-            .await
-            .unwrap();
+        let door = Door::open(
+            Arc::clone(&server),
+            0,
+            Some(Ipv4Addr::LOCALHOST.into()),
+            false,
+        )
+        .await
+        .unwrap();
         // Two connections from one address and port, as someone relaying a
         // paired device's traffic could make to two of this computer's
         // addresses: trust belongs to the one a key worked on.
@@ -1006,9 +1027,14 @@ mod tests {
         use tokio::io::AsyncReadExt;
         let dir = tempfile::tempdir().unwrap();
         let server = sharing_server(dir.path());
-        let door = Door::open(Arc::clone(&server), 0, Ipv4Addr::LOCALHOST.into(), false)
-            .await
-            .unwrap();
+        let door = Door::open(
+            Arc::clone(&server),
+            0,
+            Some(Ipv4Addr::LOCALHOST.into()),
+            false,
+        )
+        .await
+        .unwrap();
         let code = server.devices.start_pairing();
         let (device, _) = server
             .devices
@@ -1047,7 +1073,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let server = sharing_server(dir.path());
         let host: IpAddr = Ipv4Addr::LOCALHOST.into();
-        let door = Door::open(Arc::clone(&server), 0, host, false)
+        let door = Door::open(Arc::clone(&server), 0, Some(host), false)
             .await
             .unwrap();
         let take = |peer: SocketAddr| {
@@ -1082,19 +1108,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_local_only_server_stays_private_even_during_pairing() {
+        use axum::serve::Listener;
+        let dir = tempfile::tempdir().unwrap();
+        let server = sharing_server(dir.path());
+        let mut door = open(Arc::clone(&server), 0).await.unwrap();
+        assert!(server.shares());
+        assert!(door
+            .listener
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .ip()
+            .is_loopback());
+        assert!(!server.on_network() && door.advert.is_none() && door.retry.is_none());
+        assert!(addresses().is_empty());
+        let _client = TcpStream::connect((Ipv4Addr::LOCALHOST, door.port))
+            .await
+            .unwrap();
+        let _ = door.accept().await;
+        assert!(!door.shared && !server.on_network());
+    }
+
+    #[tokio::test]
     async fn a_network_that_could_not_be_listened_on_is_tried_again() {
         use axum::serve::Listener;
         let dir = tempfile::tempdir().unwrap();
         let server = sharing_server(dir.path());
         // An address that is not this computer's cannot be listened on.
         let nowhere: IpAddr = Ipv4Addr::new(192, 0, 2, 1).into();
-        let mut door = Door::open(Arc::clone(&server), 0, nowhere, false)
+        let mut door = Door::open(Arc::clone(&server), 0, Some(nowhere), false)
             .await
             .unwrap();
         assert!(server.shares() && !server.on_network());
 
         // What stopped the network passes.
-        door.network_host = Ipv4Addr::LOCALHOST.into();
+        door.network_host = Some(Ipv4Addr::LOCALHOST.into());
         let mut changes = server.changes.follow();
         let on_network = async {
             while !server.on_network() {
@@ -1117,7 +1167,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let server = sharing_server(dir.path());
         let host: IpAddr = Ipv4Addr::LOCALHOST.into();
-        let mut door = Door::open(Arc::clone(&server), 0, host, false)
+        let mut door = Door::open(Arc::clone(&server), 0, Some(host), false)
             .await
             .unwrap();
         // Two connections: this computer's own, and one taken as the door
