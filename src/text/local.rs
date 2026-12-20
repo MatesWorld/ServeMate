@@ -25,6 +25,7 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
+use llama_cpp_2::LlamaStateSeqFlags;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -613,7 +614,8 @@ fn hold<'a>(
 
 /// Gives the session room for `required` tokens, if it has less: rounded up
 /// in `CONTEXT_GROW_STEP` increments, up to what the model was trained with.
-/// Growing reads the held text again.
+/// What the session read moves into the larger one, so a long prompt read
+/// ahead is not read again. It is read again only if it cannot move.
 fn grow<'a>(
     backend: &LlamaBackend,
     model: &'a LlamaModel,
@@ -626,8 +628,22 @@ fn grow<'a>(
     }
     let capacity = session_capacity(required, model.n_ctx_train() as usize);
     let held = std::mem::take(&mut session.held);
+    let read = (!held.is_empty())
+        .then(|| {
+            session
+                .context()
+                .state_seq_get(0, LlamaStateSeqFlags::empty())
+        })
+        .and_then(Result::ok);
     session.context = None;
     session.context = Some(new_context(backend, model, capacity)?);
+    if let Some(read) = read {
+        if session.context_mut().state_seq_set(&read, 0).is_ok() {
+            session.held = held;
+            return Ok(());
+        }
+        session.context_mut().clear_kv_cache();
+    }
     read_from_common_start(session, &held)
 }
 
@@ -1081,6 +1097,17 @@ Repeat this text exactly.
             // A reply nobody waits for is not written.
             assert!(generate(backend, &model, &mut session, &drafted, &|| true).is_err());
             assert_eq!(misled, plain, "{:.40}", text);
+            // Most of the prompt read ahead in the smallest session: what it
+            // read moves to a larger one for the reply.
+            let prompt = model
+                .vocab()
+                .tokenize(drafted.prompt.as_bytes(), false, true);
+            let mut session = None;
+            let opened = open_session(backend, &model, &mut session, 1).unwrap();
+            let ahead = &prompt[..(prompt.len() - 2).min(INITIAL_CONTEXT_TOKENS - 8)];
+            hold(backend, &model, opened, ahead).unwrap();
+            let moved = generate(backend, &model, &mut session, &drafted, &waited_for).unwrap();
+            assert_eq!(moved, plain, "{:.40}", text);
         }
     }
 
