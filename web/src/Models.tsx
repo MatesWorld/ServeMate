@@ -325,7 +325,7 @@ function planCaption(provider: Provider) {
   const missing = isNotInstalled(provider);
   if (provider.install?.installing)
     return missing ? "Installing…" : "Updating…";
-  if (provider.install?.failed)
+  if (provider.install?.failed && (missing || provider.ready))
     return missing ? "Could not install" : "Could not update";
   if (provider.ready) {
     const base = provider.account ?? "Signed in";
@@ -358,8 +358,7 @@ function PlanAction({
   if (
     installing ||
     (missing && provider.install) ||
-    (provider.ready && needsUpdate(provider)) ||
-    provider.install?.failed
+    (provider.ready && needsUpdate(provider))
   )
     return (
       <Button
