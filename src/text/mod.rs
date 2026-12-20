@@ -59,6 +59,13 @@ pub struct WarmRequest {
     /// clients can still ask to prepare just the connection.
     #[serde(default)]
     pub instructions: Option<String>,
+    /// For a result form. Older servers ignore this field instead of
+    /// preparing an incompatible plain-text session.
+    #[serde(default)]
+    pub result_instructions: Option<String>,
+    /// Only an active recording or writing session requests an API connection.
+    #[serde(default)]
+    pub preconnect: bool,
     /// Speech only: the model is in use now, so keep it quick to answer (see
     /// `Speech::keep_warm`). It is not loaded for this.
     #[serde(default)]
@@ -216,10 +223,18 @@ impl TextProviders {
             chatgpt::ID => self.chatgpt.warm(request.model.is_none()).await,
             codex::ID => self.codex.warm(),
             claude_code::ID => {
-                if let Some(instructions) = request.instructions {
+                let result = request.result_instructions.is_some();
+                if let Some(instructions) = request.result_instructions.or(request.instructions) {
                     let binary = self.installs.installed_binary(claude_code::ID);
+                    if result
+                        && binary.as_ref().is_some_and(|(version, _)| {
+                            !claude_code::returns_results(Some(version))
+                        })
+                    {
+                        return;
+                    }
                     self.claude_code
-                        .warm(request.model, instructions, binary)
+                        .warm(request.model, instructions, result, binary)
                         .await;
                 }
             }
@@ -247,7 +262,8 @@ impl TextProviders {
             return Err(TextError::new(Problem::BadRequest, "input is empty"));
         }
         // Never as text: the instructions were written for the form.
-        if request.result && !fills_in_forms(provider, self.installs.installed_version(provider)) {
+        if request.result && !fills_in_forms(provider, || self.installs.installed_version(provider))
+        {
             return Err(TextError::new(
                 Problem::BadRequest,
                 format!("{provider} cannot reply with the result form"),
@@ -286,11 +302,11 @@ impl TextProviders {
 /// its installed program when that is known. Antigravity's agent has no
 /// tools, and a Claude Code too old for the form would answer in text. One
 /// not yet probed is asked all the same: it fills in the form or fails.
-fn fills_in_forms(provider: &str, version: Option<String>) -> bool {
+fn fills_in_forms(provider: &str, version: impl FnOnce() -> Option<String>) -> bool {
     match provider {
         antigravity::ID => false,
         claude_code::ID => {
-            version.is_none_or(|version| claude_code::returns_results(Some(&version)))
+            version().is_none_or(|version| claude_code::returns_results(Some(&version)))
         }
         _ => true,
     }
@@ -306,12 +322,15 @@ mod tests {
             .into_iter()
             .chain(crate::cloud::APIS)
         {
-            assert!(fills_in_forms(provider, None), "{provider}");
+            assert!(
+                fills_in_forms(provider, || panic!("not a CLI version gate")),
+                "{provider}"
+            );
         }
-        assert!(!fills_in_forms(antigravity::ID, None));
-        assert!(fills_in_forms(claude_code::ID, Some("2.1.205".into())));
-        assert!(fills_in_forms(claude_code::ID, Some("2.2.0".into())));
-        assert!(!fills_in_forms(claude_code::ID, Some("2.1.204".into())));
-        assert!(fills_in_forms(claude_code::ID, None));
+        assert!(!fills_in_forms(antigravity::ID, || None));
+        assert!(fills_in_forms(claude_code::ID, || Some("2.1.205".into())));
+        assert!(fills_in_forms(claude_code::ID, || Some("2.2.0".into())));
+        assert!(!fills_in_forms(claude_code::ID, || Some("2.1.204".into())));
+        assert!(fills_in_forms(claude_code::ID, || None));
     }
 }

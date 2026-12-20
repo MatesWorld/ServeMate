@@ -375,6 +375,10 @@ pub async fn dictate(home: &Home, recording: Recording) -> Result<GeneratedText>
 pub(crate) struct Cleaner(Harness, Vec<ModelInfo>);
 
 impl Cleaner {
+    pub(crate) fn models(&self) -> &[ModelInfo] {
+        &self.1
+    }
+
     pub(crate) fn alive(&mut self) -> bool {
         self.0
             ._child
