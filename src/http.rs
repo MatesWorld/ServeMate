@@ -477,7 +477,11 @@ async fn connection(
     Ok(Json(Connection {
         key: server.settings.get().key,
         on_network: server.on_network(),
-        address: network::network_address().map(|ip| format!("https://{ip}:{}", server.port())),
+        address: if !cfg!(windows) || server.shares() {
+            network::network_address().map(|ip| format!("https://{ip}:{}", server.port()))
+        } else {
+            None
+        },
         fingerprint: crate::tls::hex(&fingerprint(&server)?),
         local: is_this_computer(peer, &headers),
     }))
