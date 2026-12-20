@@ -6,33 +6,26 @@ import {
   SelectTrigger,
 } from "../shadcn/select";
 
-// The rows of the AI models settings, shared by the app's AI Models screen
-// and ServeMate's page, so the two look and behave the same. They are drawn
-// from what they are given: every word on them is passed in.
-//
-//   <Group>
-//     <Setting row={<Row title="Cleanup">…</Row>}>
-//       <Row sub title="Writing style">…</Row>
-//     </Setting>
-//     <DeviceRow icon={…} name="iPhone" about="Active now">…</DeviceRow>
-//   </Group>
-
-/** A raised card of rows, parted by hairlines. */
-export function Group({ children }: { children: ReactNode }) {
+export function Group({
+  title,
+  children,
+}: {
+  title?: string;
+  children: ReactNode;
+}) {
   return (
-    <div className="rounded-lg border border-border bg-surface-raised px-4 py-1">
-      <div className="divide-y divide-border">{children}</div>
-    </div>
+    <section>
+      {title && (
+        <h3 className="px-1 pb-2 text-eyebrow text-text-muted">{title}</h3>
+      )}
+      <div className="divide-y divide-border rounded-lg border border-border bg-surface-raised px-4">
+        {children}
+      </div>
+    </section>
   );
 }
 
-/**
- * One row: its name on the left and its control at the right edge. Every
- * control is as wide as the others (`CONTROL_WIDTH`), so they all end on one
- * line. `caption` goes under the control, at the same edge. `sub` is a
- * setting of the row above: no line between them, and a quieter, indented
- * name. Settings search finds the row by its name (`data-setting-row`).
- */
+/** One setting, with any explanation directly below its name. */
 export function Row({
   title,
   caption,
@@ -47,24 +40,19 @@ export function Row({
   return (
     <div
       data-setting-row
-      className={`flex flex-col justify-center ${sub ? "min-h-10 py-1" : "min-h-12 py-1.5"}`}
+      className={`flex flex-wrap items-center justify-end gap-x-5 gap-y-1 ${
+        caption ? "py-3" : sub ? "min-h-10 py-1" : "min-h-11 py-[5px]"
+      }`}
     >
-      {/* On a narrow window the control goes under its name. */}
-      <div className="flex flex-wrap items-center justify-end gap-x-2.5 gap-y-1">
-        <h3
-          className={`min-w-24 flex-1 ${
-            sub
-              ? "ps-3.5 text-caption text-text-secondary"
-              : "text-body-sm font-medium text-text-primary"
-          }`}
-        >
-          {title}
-        </h3>
-        {children}
+      <div
+        className={`min-w-24 flex-1 [overflow-wrap:anywhere] ${sub ? "ps-3.5 text-text-secondary" : "text-text-primary"}`}
+      >
+        <h4 className="text-caption">{title}</h4>
+        {caption && (
+          <p className="text-supporting text-text-secondary">{caption}</p>
+        )}
       </div>
-      {caption && (
-        <p className="mt-1 text-end text-[13px] text-text-muted">{caption}</p>
-      )}
+      {children}
     </div>
   );
 }
@@ -81,14 +69,14 @@ export function Setting({
   return (
     <div>
       {row}
-      {children && <div className="-mt-1.5 pb-2">{children}</div>}
+      {children && <div className="not-empty:pb-2">{children}</div>}
     </div>
   );
 }
 
 /** The square a device's icon sits on. */
 export const deviceTileClass =
-  "flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-md bg-surface-sunk text-text-secondary";
+  "flex size-8 shrink-0 items-center justify-center rounded-md bg-surface-sunk text-text-secondary";
 
 /** A device that uses the models: its icon, its name, `about` it under
     that, and its action (`children`) at the right edge. */
@@ -105,13 +93,14 @@ export function DeviceRow({
 }) {
   return (
     // On a narrow window the action goes under the name, which stays read.
-    <div className="flex min-h-12 flex-wrap items-center justify-end gap-x-3.5 gap-y-1.5 py-1.5">
+    <div
+      data-setting-row
+      className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5 py-3"
+    >
       <span className={deviceTileClass}>{icon}</span>
       <div className="min-w-24 flex-1">
-        <div className="truncate text-body-sm font-medium text-text-primary">
-          {name}
-        </div>
-        <div className="mt-0.5 truncate text-[13px] text-text-muted">
+        <h4 className="truncate text-caption text-text-primary">{name}</h4>
+        <div className="truncate text-supporting text-text-secondary">
           {about}
         </div>
       </div>

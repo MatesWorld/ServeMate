@@ -1,4 +1,4 @@
-/* ServeMate Motion
+/* TalkMate Motion
  *
  * How popups arrive and leave. Menus, pickers, tips and toasts are UI SDK
  * popups: the SDK marks their first frame (`data-starting-style`) and their
@@ -79,22 +79,16 @@
    another one: then the next shows at once. Tips fade out as they close. */
 .tip {
   animation: motion-fade-in 120ms ease-out 300ms backwards;
+  transition: opacity 80ms var(--ease-in);
 }
 .tip.tip-warm {
   animation: none;
 }
-.tip,
-.info-tooltip {
-  transition: opacity 80ms var(--ease-in);
-}
-.info-tooltip[data-starting-style],
-.tip[data-ending-style],
-.info-tooltip[data-ending-style] {
+.tip[data-ending-style] {
   opacity: 0;
 }
 @media (prefers-reduced-motion: reduce) {
-  .tip,
-  .info-tooltip {
+  .tip {
     transition: none;
   }
 }

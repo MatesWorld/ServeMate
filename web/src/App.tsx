@@ -1,13 +1,13 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "@ui-sdk/react/toast";
-import { ChevronRightIcon, PlusIcon } from "@/components/icons/sf";
+import { PlusIcon } from "@/components/icons/sf";
 import { Button } from "@/components/shadcn/button";
 import { DeviceRow, Group, Row } from "@/components/shared/SettingsRows";
 import { AddDeviceWindow } from "./AddDeviceWindow";
 import { Apps } from "./Apps";
-import { Logo } from "./Logo";
+import { Sidebar, revealSettingRow, categories } from "./Sidebar";
 import { CodeSignIn, ModelLibrary, type SigningIn } from "./Models";
-import { ComputerIcon, Eyebrow, PhoneIcon } from "./parts";
+import { ComputerIcon, PhoneIcon } from "./parts";
 import {
   api,
   run,
@@ -17,59 +17,77 @@ import {
   type Status,
 } from "./server";
 
-/** ServeMate's settings page: the shared models, each app's section,
-    the other devices, and how programs reach the server. */
 export function App() {
-  const { status, running } = useServer();
+  const { status } = useServer();
+  if (!status)
+    return (
+      <p role="status" className="text-caption text-text-muted">
+        Connecting…
+      </p>
+    );
+  return <Settings status={status} />;
+}
+
+function Settings({ status }: { status: Status }) {
+  const [selection, setSelection] = useState<string>();
+  const content = useRef<HTMLDivElement>(null);
+  const sections = categories(status);
+  const active =
+    sections.find((section) => section.id === selection) ?? sections[0];
+  const app = active.app;
   const [adding, setAdding] = useState(false);
   // A sign-in that waits for the code its page shows.
   const [signingIn, setSigningIn] = useState<SigningIn | null>(null);
   // Claude Code can finish by itself, in the browser: then nothing waits.
   const signedIn =
     !!signingIn &&
-    !!status?.text.find((one) => one.id === signingIn.provider.id)?.ready;
+    !!status.text.find((one) => one.id === signingIn.provider.id)?.ready;
   useEffect(() => {
     if (signedIn) setSigningIn(null);
   }, [signedIn]);
 
   return (
-    <main className="mx-auto max-w-[620px] rounded-xl border border-border bg-surface px-[18px] pt-4 pb-[18px] shadow-soft">
-      <header className="mb-5 flex items-center justify-between gap-3">
-        <Logo />
-        <span
-          role="status"
-          className="flex items-center gap-2 text-[13px] text-text-muted"
+    <main className="flex h-[min(620px,100dvh)] w-[min(880px,100vw)] overflow-hidden rounded-xl bg-surface shadow-dialog max-sm:h-dvh max-sm:flex-col max-sm:rounded-none">
+      <Sidebar
+        sections={sections}
+        status={status}
+        active={active}
+        onPick={(section, row) => {
+          setSelection(section.id);
+          if (row)
+            requestAnimationFrame(() => revealSettingRow(content.current, row));
+        }}
+      />
+      <section
+        className="flex min-h-0 min-w-0 flex-1 flex-col"
+        aria-labelledby="category"
+      >
+        <h2
+          id="category"
+          className="shrink-0 truncate px-10 pt-7 pb-5 text-heading-2 max-md:px-4 max-sm:py-3"
         >
-          <i
-            className={`h-2 w-2 rounded-full ${running ? "bg-success" : "bg-text-whisper"}`}
-          />
-          {running && status ? `Running on ${status.computer}` : "Not running"}
-        </span>
-      </header>
-
-      {status && (
-        <>
-          <Eyebrow>AI models</Eyebrow>
-          <ModelLibrary status={status} onSigningIn={setSigningIn} />
-
-          <Apps status={status} onSigningIn={setSigningIn} />
-
-          <Eyebrow>Other devices</Eyebrow>
-          <Devices status={status} onAdd={() => setAdding(true)} />
-
-          <Eyebrow>Advanced</Eyebrow>
-          <Advanced />
-
-          {adding && (
-            <AddDeviceWindow status={status} onClose={() => setAdding(false)} />
+          {active.label}
+        </h2>
+        <div
+          ref={content}
+          key={active.id}
+          className="min-h-0 flex-1 space-y-5 overflow-y-auto px-10 pb-6 max-md:px-4"
+        >
+          {app && <Apps app={app} status={status} onSigningIn={setSigningIn} />}
+          {active.id === "devices" && (
+            <Devices status={status} onAdd={() => setAdding(true)} />
           )}
-          {signingIn && (
-            <CodeSignIn
-              signingIn={signingIn}
-              onClose={() => setSigningIn(null)}
-            />
+          {active.id === "models" && (
+            <ModelLibrary status={status} onSigningIn={setSigningIn} />
           )}
-        </>
+          {active.id === "advanced" && <Advanced />}
+        </div>
+      </section>
+      {adding && (
+        <AddDeviceWindow status={status} onClose={() => setAdding(false)} />
+      )}
+      {signingIn && (
+        <CodeSignIn signingIn={signingIn} onClose={() => setSigningIn(null)} />
       )}
     </main>
   );
@@ -101,48 +119,69 @@ function Devices({ status, onAdd }: { status: Status; onAdd: () => void }) {
   }, []);
   const devices = status.devices;
   return (
-    <Group>
-      {/* Under the "Other devices" heading: the row says what it does. */}
-      <Row title="Add a device">
-        {devices.length ? (
+    <>
+      {!status.apps.length && (
+        <p className="text-caption text-text-secondary">
+          No app has connected yet. Each app that uses this server shows its
+          settings here.
+        </p>
+      )}
+      <Group title="Connected devices">
+        <Row
+          title={`${devices.length} ${devices.length === 1 ? "device" : "devices"}`}
+        >
           <Button size="row" aria-label="Add a device" onClick={onAdd}>
             <PlusIcon size={14} />
             Add
           </Button>
-        ) : (
-          <Button size="row" aria-label="Set up a device" onClick={onAdd}>
-            Set up
-          </Button>
-        )}
-      </Row>
-      {devices.map((device) => (
-        <DeviceRow
-          key={device.id}
-          icon={device.kind === "phone" ? <PhoneIcon /> : <ComputerIcon />}
-          name={device.name}
-          about={[device.system, lastActive(device)]
-            .filter(Boolean)
-            .join(" · ")}
-        >
-          <Button
-            size="row"
-            aria-label={`Disconnect ${device.name}`}
-            data-agent-confirm={`Disconnects ${device.name} from this server`}
-            onClick={() => run(() => api("DELETE", `/v1/devices/${device.id}`))}
+        </Row>
+        {devices.map((device) => (
+          <DeviceRow
+            key={device.id}
+            icon={device.kind === "phone" ? <PhoneIcon /> : <ComputerIcon />}
+            name={device.name}
+            about={[device.system, lastActive(device)]
+              .filter(Boolean)
+              .join(" · ")}
           >
-            Disconnect
-          </Button>
-        </DeviceRow>
-      ))}
-    </Group>
+            <Button
+              size="row"
+              aria-label={`Disconnect ${device.name}`}
+              data-agent-confirm={`Disconnects ${device.name} from this server`}
+              onClick={() =>
+                run(() => api("DELETE", `/v1/devices/${device.id}`))
+              }
+            >
+              Disconnect
+            </Button>
+          </DeviceRow>
+        ))}
+      </Group>
+    </>
   );
 }
 
 /** How the owner's own programs reach the server. */
 function Advanced() {
-  const [open, setOpen] = useState(false);
   const [keyShown, setKeyShown] = useState(false);
-  const [connection, setConnection] = useState<Connection | null>(null);
+  const [connection, setConnection] = useState<Connection | null>();
+  const load = async () => {
+    setConnection(undefined);
+    setConnection(
+      (await run(() => api<Connection>("GET", "/v1/connection"))) ?? null,
+    );
+  };
+  useEffect(() => {
+    void load();
+  }, []);
+  if (connection === undefined)
+    return (
+      <p role="status" className="text-caption">
+        Loading…
+      </p>
+    );
+  if (!connection) return <Button onClick={load}>Try again</Button>;
+
   const copy = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -157,63 +196,47 @@ function Advanced() {
     copied?: string | null,
     more?: ReactNode,
   ) => (
-    <div className="flex min-h-12 items-center gap-2.5 py-1.5">
-      <span className="me-auto text-body-sm font-medium">{title}</span>
-      <span className="min-w-0 truncate text-[13px] text-text-muted">
+    <div
+      data-setting-row
+      className="flex min-h-11 flex-wrap items-center gap-x-5 gap-y-1 py-1.5"
+    >
+      <h4 className="me-auto text-caption">{title}</h4>
+      <span className="min-w-0 flex-1 text-end text-supporting text-text-secondary [overflow-wrap:anywhere] max-md:order-last max-md:basis-full max-md:text-start">
         {value}
       </span>
-      {more}
-      {copied && (
-        <Button aria-label={`Copy ${title}`} onClick={() => copy(copied)}>
-          Copy
-        </Button>
-      )}
+      <div className="flex gap-2">
+        {more}
+        {copied && (
+          <Button
+            className="w-[82px]"
+            aria-label={`Copy ${title}`}
+            onClick={() => copy(copied)}
+          >
+            Copy
+          </Button>
+        )}
+      </div>
     </div>
   );
   const agents = `${location.origin}/mcp`;
   return (
-    <Group>
-      <Button
-        variant="link"
-        size="inline"
-        aria-expanded={open}
-        className="min-h-12 w-full justify-between px-0 text-body-sm font-medium text-text-primary"
-        onClick={async () => {
-          setOpen(!open);
-          // Where the server answers may have changed since the page opened.
-          if (!open)
-            setConnection(
-              (await run(() => api<Connection>("GET", "/v1/connection"))) ??
-                connection,
-            );
-        }}
-      >
-        Server Key, address and agents
-        <ChevronRightIcon
-          className={`text-text-muted transition-transform duration-150 ${open ? "rotate-90" : ""}`}
-        />
-      </Button>
-      {open && connection && (
-        <>
-          {/* The key is the owner's to copy, not an agent's to read. */}
-          <div data-agent-hidden>
-            {line(
-              "Server Key",
-              keyShown ? connection.key : "••••••••••••",
-              connection.key,
-              <Button onClick={() => setKeyShown(!keyShown)}>
-                {keyShown ? "Hide" : "Show"}
-              </Button>,
-            )}
-          </div>
-          {line(
-            "Address for other devices",
-            connection.address ?? "Not on a network",
-            connection.address,
-          )}
-          {line("Address for AI agents", agents, agents)}
-        </>
+    <Group title="Connection">
+      <div data-agent-hidden>
+        {line(
+          "Server Key",
+          keyShown ? connection.key : "••••••••••••",
+          connection.key,
+          <Button className="w-[82px]" onClick={() => setKeyShown(!keyShown)}>
+            {keyShown ? "Hide" : "Show"}
+          </Button>,
+        )}
+      </div>
+      {line(
+        "Address for other devices",
+        connection.address ?? "Not on a network",
+        connection.address,
       )}
+      {line("Address for AI agents", agents, agents)}
     </Group>
   );
 }

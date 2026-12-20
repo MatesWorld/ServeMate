@@ -1,46 +1,48 @@
-/* ServeMate's settings page, drawn with its own tokens and controls
-   (`styles/`, `components/`). */
 @import "@ui-sdk/core/layer.css";
 @import "tailwindcss";
 @import "./styles/theme.css";
 @import "./styles/motion.css";
 @import "./styles/tailwind-theme.css";
 @import "./styles/controls.css";
-
-/* Tailwind finds the class names in every file of `src` by itself. */
-
-/* Inter (SIL Open Font License), which the server hands out (`/fonts`). */
-@font-face {
-  font-family: "Inter";
-  src: url("/fonts/inter-400.woff2") format("woff2");
-  font-weight: 400;
-  font-display: block;
-}
-@font-face {
-  font-family: "Inter";
-  src: url("/fonts/inter-500.woff2") format("woff2");
-  font-weight: 500;
-  font-display: block;
-}
-@font-face {
-  font-family: "Inter";
-  src: url("/fonts/inter-600.woff2") format("woff2");
-  font-weight: 600;
-  font-display: block;
-}
+@import "./styles/typography.css";
 
 :root {
-  font-family: var(--font-sans);
-  font-size: 16px;
-  line-height: 24px;
-  font-feature-settings: "lnum", "locl";
-  font-synthesis: none;
-  -webkit-font-smoothing: antialiased;
   color: var(--color-text-primary);
-  background-color: var(--color-canvas);
+  background-color: color-mix(
+    in srgb,
+    var(--color-text-primary) 6%,
+    var(--color-canvas)
+  );
 }
 
-body {
-  margin: 0;
-  padding: 28px 16px 48px;
+#root {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+}
+
+/* A settings row opened from Settings search glows briefly where it lands.
+   The glow is a layer behind the row: it reaches into the card's side
+   padding but stops short of the dividers and the card's edges. */
+.setting-row-flash {
+  position: relative;
+  isolation: isolate;
+}
+.setting-row-flash::before {
+  content: "";
+  position: absolute;
+  inset: 3px -8px;
+  z-index: -1;
+  border-radius: var(--radius-sm);
+  background-color: color-mix(in srgb, var(--color-accent) 10%, transparent);
+  animation: setting-row-flash 1.8s ease-out both;
+}
+@keyframes setting-row-flash {
+  from,
+  45% {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
 }

@@ -12,7 +12,7 @@ import {
 import { ToggleGroup, ToggleGroupItem } from "@/components/shadcn/toggle-group";
 import { Group, Row, Setting } from "@/components/shared/SettingsRows";
 import { Switch } from "@/components/ui/ToggleSwitch";
-import { Eyebrow, Window } from "./parts";
+import { Window } from "./parts";
 import {
   CATEGORIES,
   categoryName,
@@ -103,13 +103,13 @@ export function AutomaticStyling({ status }: { status: Status }) {
         }
       >
         {on && (
-          <div className="flex flex-col gap-3 pt-1">
+          <div className="@container flex flex-col gap-3 pt-1">
             <ToggleGroup
               aria-label="Where you dictate"
               value={[category]}
               deselectable={false}
               width="fill"
-              className="w-full"
+              className="w-full @max-[440px]:grid @max-[440px]:grid-cols-2"
               onValueChange={(next) => {
                 const picked = next[0] as Category | undefined;
                 if (picked) setCategory(picked);
@@ -158,7 +158,7 @@ function StyleCards({
         if (value && value !== style)
           void pickCategoryStyle(category, value as Style);
       }}
-      className="grid grid-cols-3 gap-2"
+      className="grid grid-cols-1 gap-2 @min-[440px]:grid-cols-3"
     >
       {STYLES.map(([value, label]) => (
         <Radio
@@ -241,16 +241,13 @@ function PlacesWindow({
   );
   const list = (title: string, places: Place[]) =>
     places.length > 0 && (
-      <>
-        <Eyebrow>{title}</Eyebrow>
-        <Group>
-          {places.map((place) => (
-            <Row key={place.id} title={place.name}>
-              <PlaceCategory place={place} />
-            </Row>
-          ))}
-        </Group>
-      </>
+      <Group title={title}>
+        {places.map((place) => (
+          <Row key={place.id} title={place.name}>
+            <PlaceCategory place={place} />
+          </Row>
+        ))}
+      </Group>
     );
   return (
     <Window title="Apps and websites" width={480} onClose={onClose}>
@@ -259,10 +256,10 @@ function PlacesWindow({
           Dictate in an app or website to customize its style here.
         </p>
       ) : (
-        <div className="min-h-0 overflow-y-auto">
+        <div className="min-h-0 space-y-5 overflow-y-auto">
           <p className="m-0 -mb-2 text-caption text-text-muted">
-            The server guesses what each one is, shown in grey. Pick one to change
-            it. A website’s choice comes before its browser’s.
+            The server guesses what each one is, shown in grey. Pick one to
+            change it. A website’s choice comes before its browser’s.
           </p>
           {list(
             "Apps",

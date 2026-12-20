@@ -49,7 +49,7 @@ export function ModalFrame({
     >
       <DialogBackdrop
         ref={attachBackdrop}
-        className="modal-backdrop fixed inset-0 bg-black/[0.32]"
+        className="modal-backdrop fixed inset-0 bg-modal-scrim"
       />
       <DialogContent
         ref={attachPanel}
@@ -67,7 +67,7 @@ export function ModalFrame({
           opener.current instanceof HTMLElement ? opener.current : null
         }
         style={{ width }}
-        className={`modal-panel fixed inset-0 m-auto flex max-w-[calc(100vw-3rem)] max-h-[calc(100dvh-3rem)] flex-col ${padded ? "gap-6 overflow-y-auto p-6" : "overflow-hidden"} rounded-xl border border-border bg-modal text-start text-text-primary shadow-lifted outline-none ${className}`}
+        className={`modal-panel fixed inset-0 m-auto flex max-w-[calc(100vw-3rem)] max-h-[calc(100dvh-3rem)] flex-col ${padded ? "gap-6 overflow-y-auto p-6" : "overflow-hidden"} rounded-xl bg-modal text-start text-text-primary shadow-dialog outline-none ${className}`}
       >
         {children}
       </DialogContent>

@@ -56,15 +56,6 @@ export const ScanIcon = drawn(
 
 // Layout --------------------------------------------------------------------
 
-/** The small heading over a group of rows. */
-export function Eyebrow({ children }: { children: ReactNode }) {
-  return (
-    <h2 className="mx-1 mt-6 mb-2 text-eyebrow text-text-muted first:mt-0">
-      {children}
-    </h2>
-  );
-}
-
 /** A window over the page. */
 export function Window({
   title,

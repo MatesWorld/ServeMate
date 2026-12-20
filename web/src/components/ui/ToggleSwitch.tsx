@@ -34,10 +34,10 @@ export const Switch: React.FC<
     checked={checked}
     disabled={disabled}
     onCheckedChange={(next) => onChange(next)}
-    className="group relative h-[22px] w-[38px] shrink-0 cursor-pointer rounded-full bg-switch-off transition-colors duration-200 data-checked:bg-action data-disabled:cursor-not-allowed data-disabled:opacity-50"
+    className="group relative h-[22px] w-[38px] shrink-0 cursor-pointer rounded-full bg-switch-off transition-colors duration-200 data-checked:bg-switch-on data-disabled:cursor-not-allowed data-disabled:opacity-50"
     {...aria}
   >
-    <SwitchThumb className="absolute top-0.5 start-0.5 h-[18px] w-[18px] rounded-full bg-switch-thumb-off shadow-[0_1px_2px_rgba(0,0,0,0.18)] transition-[translate,width] duration-200 group-enabled:group-active:w-[22px] data-checked:translate-x-4 data-checked:bg-action-text data-checked:group-enabled:group-active:translate-x-3 rtl:data-checked:-translate-x-4 rtl:data-checked:group-enabled:group-active:-translate-x-3" />
+    <SwitchThumb className="absolute top-0.5 start-0.5 h-[18px] w-[18px] rounded-full bg-switch-thumb-off shadow-soft transition-[translate,width] duration-200 group-enabled:group-active:w-[22px] data-checked:translate-x-4 data-checked:bg-switch-thumb-on data-checked:group-enabled:group-active:translate-x-3 rtl:data-checked:-translate-x-4 rtl:data-checked:group-enabled:group-active:-translate-x-3" />
   </SwitchRoot>
 );
 
