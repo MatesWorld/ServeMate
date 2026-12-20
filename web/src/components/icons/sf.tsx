@@ -18,3 +18,7 @@ export const ChevronUpDownIcon = createIcon(glyphs.chevronUpDown, 14);
 export const ExternalLinkIcon = createIcon(glyphs.open, 14);
 export const RefreshIcon = createIcon(glyphs.refresh, 14);
 export const SignOutIcon = createIcon(glyphs.logOut, 14);
+
+export const SlidersIcon = createIcon(glyphs.options);
+export const SparklesIcon = createIcon(glyphs.sparkle);
+export const MoreHorizontalIcon = createIcon(glyphs.moreHorizontal, 16);

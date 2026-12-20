@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "@ui-sdk/react/toast";
 import { Button } from "@/components/shadcn/button";
-import { ServerMark } from "./Logo";
 import { ComputerIcon, PhoneIcon, ScanIcon, Segmented, Window } from "./parts";
 import { api, run, type PairingCode, type Status } from "./server";
 
@@ -98,7 +97,7 @@ export function AddDeviceWindow({
     "m-0 list-decimal ps-5 text-start text-caption text-text-secondary";
 
   return (
-    <Window title="Connect a device" width={440} onClose={onClose}>
+    <Window title="Add a device" width={440} onClose={onClose}>
       <div className="flex min-h-[380px] flex-col items-center gap-4 text-center">
         <Segmented
           label="Device"
@@ -139,10 +138,7 @@ export function AddDeviceWindow({
                   alt="QR code"
                   className="block h-[184px] w-[184px]"
                 />
-                <span className="absolute inset-0 m-auto flex h-10 w-10 items-center justify-center rounded-md bg-[#111111] text-white">
-                  <ServerMark size={24} light="#111111" />
-                </span>
-              </div>
+                </div>
               <span className={pill}>
                 <ScanIcon size={14} />
                 Scan in the app {clock(left)}
@@ -174,7 +170,7 @@ export function AddDeviceWindow({
             there leaves the other device unable to connect, with no sign why. */}
         {code && !expired && status.system === "Windows" && (
           <p className="m-0 mt-auto text-[13px] text-text-muted">
-            Can’t connect? Allow ServeMate in Windows Firewall.
+            Can’t connect? Allow the server through Windows Firewall.
           </p>
         )}
       </div>

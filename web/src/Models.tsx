@@ -2,14 +2,27 @@ import {
   api,
   available,
   brand,
+  method,
   Fast,
   KeyDialog,
   KeyField,
   useRoutes,
 } from "@/components/shared/CloudControls";
-import { RefreshIcon, SignOutIcon } from "@/components/icons/sf";
+import {
+  MoreHorizontalIcon,
+  RefreshIcon,
+  SignOutIcon,
+} from "@/components/icons/sf";
 import { saveKey, speechWithPlan, signOutOfClaude } from "./server";
 import { useState } from "react";
+import {
+  Menu,
+  MenuTrigger,
+  MenuPanel,
+  MenuRadioGroup,
+  MenuRadioItem,
+  MenuItem,
+} from "@/components/ui/Menu";
 import { Button } from "@/components/shadcn/button";
 import { fieldChrome } from "@/components/shared/dialogChrome";
 import {
@@ -29,7 +42,7 @@ import {
   type ModelMark,
 } from "@/components/shared/ModelDropdown";
 import { Group, Picker, Row } from "@/components/shared/SettingsRows";
-import { Eyebrow, Window } from "./parts";
+import { Window } from "./parts";
 import {
   change,
   changeApp,
@@ -209,40 +222,77 @@ export function ModelLibrary({
   const [keyFor, setKeyFor] = useState<Provider | null>(null);
   const groups = useRoutes(status.text, false, null, () => {});
   return (
-    <Group>
-      <Row
-        title="Models on this computer"
-        caption={here ? `${here} downloaded` : "None downloaded yet"}
-      >
-        <Button size="row" onClick={() => setManaging(true)}>
-          Manage
-        </Button>
-      </Row>
-      {groups.map(({ name, provider: p, switcher }) => (
-        <Row
-          key={name}
-          title={name}
-          caption={!api(p.id) ? planCaption(p) : undefined}
-        >
-          <div className="flex flex-wrap justify-end items-center gap-2">
-            <div className="w-[188px]">{switcher}</div>
-            {api(p.id) ? (
-              <div className="w-[172px]">
-                <KeyField provider={p} open={() => setKeyFor(p)} />
-              </div>
-            ) : (
-              <>
-                <PlanAction provider={p} onSigningIn={onSigningIn} />
-                {p.ready && (
-                  <Button size="row" onClick={() => void signOut(p, status)}>
-                    Sign out
-                  </Button>
-                )}
-              </>
-            )}
-          </div>
+    <>
+      <Group title="On this computer">
+        <Row title="Downloaded models" caption={`${here} downloaded`}>
+          <Button size="row" onClick={() => setManaging(true)}>
+            Manage
+          </Button>
         </Row>
-      ))}
+      </Group>
+      {groups.length > 0 && (
+        <Group title="AI plans">
+          {groups.map(({ name, provider: p, routes, select }) => (
+            <Row key={name} title={name} caption={planCaption(p)}>
+              <div className="flex items-center gap-2">
+                {api(p.id) ? (
+                  <Button size="row" onClick={() => setKeyFor(p)}>
+                    {p.ready ? "Manage key" : "Enter API key"}
+                  </Button>
+                ) : (
+                  <PlanAction
+                    key={p.id}
+                    provider={p}
+                    onSigningIn={onSigningIn}
+                    status={status}
+                  />
+                )}
+                {routes.length > 1 && (
+                  <Menu>
+                    <MenuTrigger
+                      aria-label={`${name} options`}
+                      render={
+                        <Button
+                          size="none"
+                          className="size-[30px] text-text-muted"
+                        />
+                      }
+                    >
+                      <MoreHorizontalIcon />
+                    </MenuTrigger>
+                    <MenuPanel label={`${name} options`}>
+                      <div className="px-2.5 py-1.5 text-eyebrow text-text-muted">
+                        Connect with
+                      </div>
+                      <MenuRadioGroup
+                        aria-label="Connect with"
+                        value={p.id}
+                        onValueChange={(id) => {
+                          const next = routes.find((route) => route.id === id);
+                          if (!next) return;
+                          select(next.id);
+                          if (api(next.id) && !next.ready) setKeyFor(next);
+                        }}
+                      >
+                        {routes.map((route) => (
+                          <MenuRadioItem key={route.id} value={route.id}>
+                            {method(route.id)}
+                          </MenuRadioItem>
+                        ))}
+                      </MenuRadioGroup>
+                      {p.ready && !api(p.id) && needsUpdate(p) && (
+                        <MenuItem onSelect={() => void signOut(p, status)}>
+                          Sign out
+                        </MenuItem>
+                      )}
+                    </MenuPanel>
+                  </Menu>
+                )}
+              </div>
+            </Row>
+          ))}
+        </Group>
+      )}
       {keyFor && (
         <KeyDialog
           provider={keyFor}
@@ -253,7 +303,7 @@ export function ModelLibrary({
       {managing && (
         <LibraryWindow status={status} onClose={() => setManaging(false)} />
       )}
-    </Group>
+    </>
   );
 }
 
@@ -270,6 +320,8 @@ function hasUpdate(provider: Provider) {
 
 /** How a plan stands, in a few words. */
 function planCaption(provider: Provider) {
+  if (api(provider.id))
+    return provider.ready ? "API key saved" : "No API key saved";
   const missing = isNotInstalled(provider);
   if (provider.install?.installing)
     return missing ? "Installing…" : "Updating…";
@@ -277,100 +329,95 @@ function planCaption(provider: Provider) {
     return missing ? "Could not install" : "Could not update";
   if (provider.ready) {
     const base = provider.account ?? "Signed in";
-    return hasUpdate(provider)
-      ? `${base} · Update ${provider.latest_version}`
-      : base;
+    if (needsUpdate(provider)) return `${base} · Update available`;
+    return `${base} · ${method(provider.id)}`;
   }
   if (missing) return "Not installed";
-  if (provider.problem === "not_signed_in") return "Not signed in";
+  if (provider.problem === "not_signed_in" || provider.action === "sign_in")
+    return "Not signed in";
   return "Not available";
 }
 
-/** The one thing to do with a plan next: sign in or out, install or update it,
-    or look again. */
+function needsUpdate(provider: Provider) {
+  return provider.install && (hasUpdate(provider) || provider.install.failed);
+}
+
+/** Model pickers already have a sign-out icon. The library uses the row button. */
 function PlanAction({
   provider,
   onSigningIn,
+  status,
 }: {
   provider: Provider;
   onSigningIn: (signingIn: SigningIn) => void;
+  status?: Status;
 }) {
   const [busy, setBusy] = useState(false);
   const missing = isNotInstalled(provider);
-  if (provider.install?.installing) return null;
-
-  if (missing && provider.install)
+  const installing = provider.install?.installing;
+  if (
+    installing ||
+    (missing && provider.install) ||
+    (provider.ready && needsUpdate(provider)) ||
+    provider.install?.failed
+  )
     return (
       <Button
         size="row"
-        disabled={busy}
-        title={provider.install.command}
+        disabled={busy || installing}
+        title={provider.install?.command}
         onClick={async () => {
           setBusy(true);
           await install(provider);
           setBusy(false);
         }}
       >
-        {provider.install.failed ? "Retry" : "Install"}
+        {installing
+          ? missing
+            ? "Installing…"
+            : "Updating…"
+          : provider.install?.failed
+            ? "Retry"
+            : missing
+              ? "Install"
+              : "Update"}
       </Button>
     );
 
-  const updateButton =
-    provider.install && (hasUpdate(provider) || provider.install.failed) ? (
-      <Button
-        size="row"
-        disabled={busy}
-        title={provider.install.command}
-        onClick={async () => {
-          setBusy(true);
-          await install(provider);
-          setBusy(false);
-        }}
-      >
-        {provider.install.failed ? "Retry" : "Update"}
+  if (provider.ready)
+    return status ? (
+      <Button size="row" onClick={() => signOut(provider, status)}>
+        Sign out
       </Button>
     ) : null;
-
-  if (provider.ready) return updateButton;
   if (provider.action === "sign_in")
     return (
-      <>
-        {updateButton}
-        <Button
-          size="row"
-          disabled={busy}
-          onClick={async () => {
-            if (provider.id === "chatgpt") return void signInToChatGPT();
-            if (provider.id === "codex") {
-              setBusy(true);
-              await signInToCodex();
-              setBusy(false);
-              return;
-            }
-            setBusy(true);
+      <Button
+        size="row"
+        disabled={busy}
+        onClick={async () => {
+          if (provider.id === "chatgpt") return void signInToChatGPT();
+          setBusy(true);
+          if (provider.id === "codex") await signInToCodex();
+          else {
             const page = await startSignIn(provider);
-            setBusy(false);
             if (page) onSigningIn({ provider, page });
-          }}
-        >
-          {busy
-            ? provider.id === "codex"
-              ? "Signing in…"
-              : "Getting ready…"
-            : "Sign in"}
-        </Button>
-      </>
+          }
+          setBusy(false);
+        }}
+      >
+        {busy
+          ? provider.id === "codex"
+            ? "Signing in…"
+            : "Getting ready…"
+          : "Sign in"}
+      </Button>
     );
-  if (provider.action === "check_again")
-    return (
-      <>
-        {updateButton}
-        <Button size="row" onClick={() => void checkAgain()}>
-          Check again
-        </Button>
-      </>
-    );
-  return updateButton;
+  return (
+    <Button size="row" onClick={() => void checkAgain()}>
+      Check again
+    </Button>
+  );
 }
 
 /** Every model this server offers, by kind, to download or delete. A model
@@ -384,61 +431,58 @@ function LibraryWindow({
 }) {
   const { wanted } = useServer();
   const list = (title: string, kind: Model["kind"]) => (
-    <>
-      <Eyebrow>{title}</Eyebrow>
-      <Group>
-        {status.models
-          .filter((model) => model.kind === kind)
-          .map((model) => {
-            const part = downloading(model, wanted);
-            return (
-              <Row
-                key={model.id}
-                title={model.name}
-                caption={
-                  part != null
-                    ? `Downloading ${percent(part)}`
-                    : model.retires
-                      ? `Retires on ${shownDay(model.retires, "en")}`
-                      : model.installed
-                        ? "Downloaded"
-                        : undefined
-                }
-              >
-                {part != null ? (
-                  <Button
-                    size="row"
-                    aria-label={`Stop downloading ${model.name}`}
-                    onClick={() => void remove(model)}
-                  >
-                    Cancel
-                  </Button>
-                ) : model.installed ? (
-                  <Button
-                    size="row"
-                    aria-label={`Delete ${model.name}`}
-                    onClick={() => removeWithUndo(model)}
-                  >
-                    Delete
-                  </Button>
-                ) : (
-                  <Button
-                    size="row"
-                    aria-label={`Download ${model.name}`}
-                    onClick={() => void download(model)}
-                  >
-                    Download
-                  </Button>
-                )}
-              </Row>
-            );
-          })}
-      </Group>
-    </>
+    <Group title={title}>
+      {status.models
+        .filter((model) => model.kind === kind)
+        .map((model) => {
+          const part = downloading(model, wanted);
+          return (
+            <Row
+              key={model.id}
+              title={model.name}
+              caption={
+                part != null
+                  ? `Downloading ${percent(part)}`
+                  : model.retires
+                    ? `Retires on ${shownDay(model.retires, "en")}`
+                    : model.installed
+                      ? "Downloaded"
+                      : undefined
+              }
+            >
+              {part != null ? (
+                <Button
+                  size="row"
+                  aria-label={`Stop downloading ${model.name}`}
+                  onClick={() => void remove(model)}
+                >
+                  Cancel
+                </Button>
+              ) : model.installed ? (
+                <Button
+                  size="row"
+                  aria-label={`Delete ${model.name}`}
+                  onClick={() => removeWithUndo(model)}
+                >
+                  Delete
+                </Button>
+              ) : (
+                <Button
+                  size="row"
+                  aria-label={`Download ${model.name}`}
+                  onClick={() => void download(model)}
+                >
+                  Download
+                </Button>
+              )}
+            </Row>
+          );
+        })}
+    </Group>
   );
   return (
-    <Window title="Models on this computer" width={480} onClose={onClose}>
-      <div className="min-h-0 overflow-y-auto">
+    <Window title="Downloaded models" width={480} onClose={onClose}>
+      <div className="min-h-0 space-y-5 overflow-y-auto">
         {list("Speech", "speech")}
         {list("Text", "text")}
       </div>
@@ -646,14 +690,14 @@ export function DictationLanguages({
   const base = known.length ? saved : [...saved, fallback];
   const picks = known.length ? known : [fallback];
   return (
-    <Row sub title="Dictation languages">
+    <Row title="Languages">
       <LanguagesDropdown
         offered={offered}
         picks={picks}
         auto={status.auto_detect_language || !known.length}
         names={names}
         text={{
-          label: "Dictation languages",
+          label: "Languages",
           autoDetect: "Auto-detect",
           search: `Search ${offered.length} languages`,
           noneFound: "No language found",

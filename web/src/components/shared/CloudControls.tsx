@@ -109,6 +109,8 @@ const methods: Record<string, string> = {
   claude_code: "Claude Code",
   antigravity: "Antigravity",
 };
+export const method = (id: string) =>
+  methods[id] ?? (api(id) ? "API key" : brand(id));
 export const brand = (id: string) => names[id] ?? id;
 export const api = (id: string) => id.endsWith("_api");
 export const combined = (route?: string | null, smart = false) =>
@@ -154,22 +156,23 @@ export function useRoutes<P extends Provider>(
         // A stored key alone never opts a user into API billing.
         routes.find((p) => !api(p.id) && available(p, speech)) ??
         routes[0];
-      const switcher = routes.length > 1 && (
-        <Segments
-          label={name}
-          value={provider.id}
-          options={routes.map((p) => [p.id, methods[p.id] ?? "API"])}
-          change={(id) => {
-            setBrowsing({ ...browsing, [name]: id });
-            if (routes.some((p) => p.id === id && available(p, speech)))
-              choose(id);
-          }}
-        />
-      );
+      const select = (id: string) => {
+        setBrowsing({ ...browsing, [name]: id });
+        if (routes.some((p) => p.id === id && available(p, speech))) choose(id);
+      };
       return {
         name,
         provider,
-        switcher,
+        routes,
+        select,
+        switcher: routes.length > 1 && (
+          <Segments
+            label={name}
+            value={provider.id}
+            options={routes.map((p) => [p.id, methods[p.id] ?? "API"])}
+            change={select}
+          />
+        ),
         id: routes[0]?.id,
         selected: routes.some((p) => p.id === active),
       };

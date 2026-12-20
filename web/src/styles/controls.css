@@ -1,6 +1,5 @@
 /* How controls look whatever screen they are on: keyboard focus, fields and
-   toasts. The app and ServeMate's settings page (server/web) both import
-   this file. */
+   toasts. */
 
 /* Every interactive control has the same visible keyboard focus treatment. */
 button:focus-visible,

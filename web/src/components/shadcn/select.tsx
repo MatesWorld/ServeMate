@@ -29,7 +29,7 @@ const Select = SelectPrimitive.Select;
 
 /** A dropdown's trigger: a field-like box with the choice and a chevron.
     The popover of a dropdown-like control uses it too. */
-const selectTriggerClass = `${fieldChrome} relative flex h-8 w-[172px] shrink-0 cursor-pointer items-center gap-2 overflow-hidden ps-3 pe-2.5 text-start text-caption font-medium text-text-primary transition-colors hover:bg-surface-hover`;
+const selectTriggerClass = `${fieldChrome} relative flex h-[34px] w-[172px] shrink-0 cursor-pointer items-center gap-2 overflow-hidden ps-3 pe-2.5 text-start text-caption font-medium text-text-primary transition-colors hover:bg-surface-hover`;
 
 /** The trigger, the width of every row's control (`CONTROL_WIDTH`). What it
     shows is cut short with an ellipsis. */
