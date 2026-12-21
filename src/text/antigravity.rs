@@ -1132,6 +1132,8 @@ fn thinking_choice(options: &[Value], effort: Effort) -> Option<(String, String)
             .to_lowercase()
     };
     let wanted: &[&str] = match effort {
+        Effort::Off => return None,
+        Effort::Minimal => &["minimal"],
         Effort::Low => &["low", "minimal"],
         Effort::Medium => &["medium"],
         Effort::High => &["high"],

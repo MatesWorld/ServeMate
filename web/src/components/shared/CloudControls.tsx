@@ -24,6 +24,7 @@ const words: Record<string, string> = {
   smart: "Smart",
   delay: "Live text delay",
   delayTip: "Lower shows words sooner. Higher can improve accuracy.",
+  off: "Off",
   minimal: "Minimal",
   low: "Low",
   medium: "Medium",

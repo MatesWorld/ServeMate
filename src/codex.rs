@@ -748,6 +748,7 @@ fn text_models(models: &Value) -> Vec<ModelInfo> {
                     .filter_map(|e| {
                         serde_json::from_value(e.get("reasoningEffort").unwrap_or(e).clone()).ok()
                     })
+                    .filter(|e| !matches!(e, Effort::Off | Effort::Minimal))
                     .collect(),
             };
             if efforts.is_empty() {
@@ -882,7 +883,7 @@ mod tests {
     #[test]
     fn text_models_keep_the_advertised_efforts() {
         let list = json!({"data":[
-            {"model":"other","inputModalities":["text"],"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"ultra"}]},
+            {"model":"other","inputModalities":["text"],"supportedReasoningEfforts":[{"reasoningEffort":"minimal"},{"reasoningEffort":"low"},{"reasoningEffort":"ultra"}]},
             {"model":"hidden","hidden":true},{"model":"speech","inputModalities":["audio"]}
         ]});
         let models = text_models(&list);
