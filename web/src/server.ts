@@ -44,6 +44,8 @@ export type ProviderModel = {
 
 /** How hard a plan's model thinks before it answers. */
 export const EFFORTS = [
+  ["off", "Off"],
+  ["minimal", "Minimal"],
   ["low", "Low"],
   ["medium", "Medium"],
   ["high", "High"],

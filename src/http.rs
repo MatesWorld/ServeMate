@@ -1145,6 +1145,13 @@ async fn change_settings(
     let chosen = |value: Option<String>| {
         value.map(|value| Some(value).filter(|value| !value.trim().is_empty()))
     };
+    if [change.claude_effort, change.antigravity_effort]
+        .iter()
+        .any(|e| matches!(e, Some(Effort::Off | Effort::Minimal)))
+        || change.chatgpt_effort == Some(Effort::Minimal)
+    {
+        return Err(ServerError::new(Problem::BadRequest, "Unsupported effort").into());
+    }
     // A provider's default model is part of what the provider says of itself.
     let cloud_providers = if change.cloud.is_some() {
         server.known_providers().await

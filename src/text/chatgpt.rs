@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, Mutex};
 
 use super::{Action, ModelInfo, Problem, ProviderKind, ProviderStatus, TextError, TextRequest};
-use crate::config::{random_token, Settings};
+use crate::config::{random_token, Effort, Settings};
 
 pub const ID: &str = "chatgpt";
 const NAME: &str = "ChatGPT";
@@ -63,6 +63,25 @@ const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// clean a dictation as well as the large ones and answer more steadily
 /// (measured November 2026); the first one the account offers is used.
 const PREFERRED_MODELS: [&str; 2] = ["gpt-5.6-luna", "gpt-6-luna"];
+
+// Regular ChatGPT uses the Responses API. Codex has its own model list.
+// These models answer with reasoning turned off; the rest use the default list.
+fn model_efforts(model: &str) -> &'static [Effort] {
+    use Effort::*;
+    match model {
+        "gpt-5.6-luna" | "gpt-6-luna" | "gpt-6.1-terra" => &[Off, Low, Medium, High, Xhigh, Max],
+        _ => &[],
+    }
+}
+
+/// The saved effort, or Low where the model cannot use it.
+fn cleanup_effort(model: &str, saved: Effort) -> Effort {
+    match saved {
+        Effort::Off if model_efforts(model).contains(&Effort::Off) => Effort::Off,
+        Effort::Off | Effort::Minimal => Effort::Low,
+        effort => effort,
+    }
+}
 
 /// What is saved of a sign-in.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +182,11 @@ impl ChatGpt {
         } else {
             Vec::new()
         };
+        let default_model = self.default_model(&models);
+        let effort = cleanup_effort(
+            default_model.as_deref().unwrap_or_default(),
+            self.settings.get().chatgpt_effort,
+        );
         ProviderStatus {
             id: ID,
             name: NAME,
@@ -179,12 +203,12 @@ impl ChatGpt {
             result: true,
             account: saved.filter(|_| signed_in).and_then(|saved| saved.account),
             dictation_model: None,
-            default_model: self.default_model(&models),
+            default_model,
             models,
             fast: false,
             fast_allowed: false,
             fast_refused: false,
-            effort: Some(self.settings.get().chatgpt_effort),
+            effort: Some(effort),
             version: None,
             latest_version: None,
             install: None,
@@ -573,11 +597,12 @@ impl ChatGpt {
             }
         };
         let token = self.access_token().await?;
+        let effort = cleanup_effort(&model, self.settings.get().chatgpt_effort);
         let mut body = serde_json::json!({
             "model": model,
             "instructions": request.instructions,
             "input": [{ "role": "user", "content": request.input }],
-            "reasoning": { "effort": self.settings.get().chatgpt_effort.name() },
+            "reasoning": { "effort": effort.for_request(request.result).name() },
             // The plan route keeps no history and only streams.
             "store": false,
             "stream": true,
@@ -734,7 +759,7 @@ fn listed_models(list: ModelList) -> Vec<ModelInfo> {
         .into_iter()
         .filter(|model| model.visibility.as_deref().unwrap_or("list") == "list")
         .map(|model| ModelInfo {
-            efforts: Vec::new(),
+            efforts: model_efforts(&model.slug).to_vec(),
             name: model.display_name.unwrap_or_else(|| model.slug.clone()),
             id: model.slug,
             fast: false,
@@ -1183,6 +1208,26 @@ mod tests {
             name: id.into(),
             fast: false,
         }
+    }
+
+    #[test]
+    fn off_is_kept_only_where_offered() {
+        for model in ["gpt-5.6-luna", "gpt-6-luna", "gpt-6.1-terra"] {
+            assert_eq!(cleanup_effort(model, Effort::Low), Effort::Low);
+            assert_eq!(cleanup_effort(model, Effort::Off), Effort::Off);
+            assert_eq!(cleanup_effort(model, Effort::High), Effort::High);
+            let list =
+                serde_json::from_value(serde_json::json!({"models":[{"slug":model}]})).unwrap();
+            assert!(listed_models(list)[0].efforts.contains(&Effort::Off));
+        }
+        assert_eq!(cleanup_effort("gpt-6.3-astra", Effort::Off), Effort::Low);
+        assert_eq!(
+            cleanup_effort("gpt-6.3-astra", Effort::Minimal),
+            Effort::Low
+        );
+        let list = serde_json::from_value(serde_json::json!({"models":[{"slug":"gpt-6.3-astra"}]}))
+            .unwrap();
+        assert!(listed_models(list)[0].efforts.is_empty());
     }
 
     #[test]

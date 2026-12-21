@@ -239,12 +239,13 @@ pub struct Config {
     pub instructions: Instructions,
 }
 
-/// How hard a plan's model thinks before it answers, by the names Claude
-/// and ChatGPT both use. More thought is a slower answer; a cleanup needs
-/// little, so the least is the usual.
+/// How hard a model thinks before it answers. Cleanup starts at Low. Off and
+/// Minimal are offered only on models that support them.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
+    Off,
+    Minimal,
     #[default]
     Low,
     Medium,
@@ -256,9 +257,19 @@ pub enum Effort {
 }
 
 impl Effort {
+    /// Structured results have only been checked at Low and above.
+    pub fn for_request(self, result: bool) -> Self {
+        match self {
+            Self::Off | Self::Minimal if result => Self::Low,
+            _ => self,
+        }
+    }
+
     /// The name a plan's model is asked with.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Off => "none",
+            Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",

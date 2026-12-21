@@ -127,6 +127,7 @@ impl Preferences {
             .get(id)
             .copied()
             .filter(|e| model.efforts.contains(e))
+            .or_else(|| Some(Effort::Low).filter(|e| model.efforts.contains(e)))
             .or_else(|| model.efforts.first().copied())
             .unwrap_or_default()
     }
@@ -262,15 +263,30 @@ fn catalog(id: &str) -> (&'static str, Vec<ModelInfo>) {
             vec![
                 model("gpt-6.3-astra", "GPT-6.3 Astra", true, all.clone()),
                 model("gpt-6.2-sol", "GPT-6.2 Sol", true, all.clone()),
-                model("gpt-6.1-terra", "GPT-6.1 Terra", true, all),
+                model(
+                    "gpt-6.1-terra",
+                    "GPT-6.1 Terra",
+                    true,
+                    vec![Off, Low, Medium, High],
+                ),
             ],
         ),
         CLAUDE => (
             "Claude",
             vec![
-                model("claude-haiku-5-5", "Haiku 5.5", false, all.clone()),
+                model(
+                    "claude-haiku-5-5",
+                    "Haiku 5.5",
+                    false,
+                    vec![Off, Low, Medium, High],
+                ),
                 model("claude-opus-5-5", "Opus 5.5", true, all.clone()),
-                model("claude-sonnet-5-5", "Sonnet 5.5", false, all.clone()),
+                model(
+                    "claude-sonnet-5-5",
+                    "Sonnet 5.5",
+                    false,
+                    vec![Minimal, Low, Medium, High],
+                ),
                 model("claude-fable-5-2", "Fable 5.2", true, all),
             ],
         ),
@@ -483,13 +499,23 @@ fn openai_reply(v: &Value, form: bool) -> Result<Reply> {
 }
 
 fn claude_message(model: &ModelInfo, r: &TextRequest, effort: &str, fast: bool) -> Value {
+    // Thinking is a separate switch from output effort. Haiku can turn it
+    // off; Sonnet can only skip up-front thinking. Both answer at low effort.
+    let thinking = match effort {
+        "none" => Some("disabled"),
+        "minimal" => Some("between_tools"),
+        _ => None,
+    };
     let mut body = json!({
         "model": model.id,
         "max_tokens": 16384,
         "system": r.instructions,
         "messages": [{"role":"user","content":r.input}],
-        "output_config": {"effort":effort},
+        "output_config": {"effort":if thinking.is_some() { "low" } else { effort }},
     });
+    if let Some(kind) = thinking {
+        body["thinking"] = json!({"type":kind});
+    }
     if model.fast && fast {
         body["speed"] = "fast".into();
     }
@@ -582,7 +608,7 @@ pub async fn generate(settings: &Settings, id: &str, r: TextRequest) -> Result<G
         .iter()
         .find(|m| Some(&m.id) == r.model.as_ref().or(provider.default_model.as_ref()))
         .ok_or_else(|| ServerError::new(Problem::UnknownModel, "Unknown API model"))?;
-    let effort = prefs.effort_for(id, model).name();
+    let effort = prefs.effort_for(id, model).for_request(r.result).name();
     let fast = model.fast && prefs.fast_for(id, &model.id);
     let key = key(settings, id).await?;
     let http = client()?;
@@ -924,6 +950,90 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_starts_at_low_and_offers_off_only_where_supported() {
+        use Effort::*;
+        let mut prefs = Preferences::default();
+        for id in APIS {
+            for model in catalog(id).1 {
+                let lowest = match model.id.as_str() {
+                    "gpt-6.1-terra" | "claude-haiku-5-5" => Some(Off),
+                    "claude-sonnet-5-5" => Some(Minimal),
+                    _ => None,
+                };
+                let change = |prefs: &mut Preferences, effort: Option<Effort>| {
+                    let value = json!({"provider":id, "model":model.id, "effort":effort});
+                    prefs.apply(serde_json::from_value(value).unwrap(), &prefs.statuses())
+                };
+                prefs.efforts.clear();
+                change(&mut prefs, None).unwrap();
+                let status = prefs.statuses().into_iter().find(|p| p.id == id).unwrap();
+                assert_eq!(status.effort, Some(Low));
+                assert_eq!(prefs.effort_for(id, &model), Low);
+                for choice in [Off, Minimal, Low, Medium, High] {
+                    assert_eq!(
+                        change(&mut prefs, Some(choice)).is_ok(),
+                        Some(choice) == lowest || matches!(choice, Low | Medium | High)
+                    );
+                }
+                assert_eq!(prefs.effort_for(id, &model), High);
+            }
+        }
+        // A choice one model lacks is not used for another, and is kept.
+        let models = catalog(CLAUDE).1;
+        let model = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+        prefs.efforts.insert(CLAUDE.into(), Off);
+        assert_eq!(prefs.effort_for(CLAUDE, model("claude-haiku-5-5")), Off);
+        assert_eq!(prefs.effort_for(CLAUDE, model("claude-sonnet-5-5")), Low);
+        assert_eq!(prefs.effort_for(CLAUDE, model("claude-haiku-5-5")), Off);
+    }
+
+    #[test]
+    fn cleanup_sends_the_provider_specific_thinking_controls() {
+        let request = TextRequest {
+            result: false,
+            ..form_request()
+        };
+        let prefs = Preferences::default();
+        for model in catalog(OPENAI).1 {
+            let effort = prefs.effort_for(OPENAI, &model);
+            let body = openai_body(&model, &request, effort.name(), false);
+            assert_eq!(body["reasoning"]["effort"], "low");
+            if model.efforts.contains(&Effort::Off) {
+                let off = openai_body(&model, &request, Effort::Off.name(), false);
+                assert_eq!(off["reasoning"]["effort"], "none");
+            }
+        }
+        for model in catalog(CLAUDE).1 {
+            let effort = prefs.effort_for(CLAUDE, &model);
+            let body = claude_message(&model, &request, effort.name(), false);
+            assert_eq!(body["output_config"]["effort"], "low");
+            assert!(body.get("thinking").is_none());
+        }
+        let models = catalog(CLAUDE).1;
+        let model = |id: &str| models.iter().find(|m| m.id == id).unwrap();
+        let off = claude_message(
+            model("claude-haiku-5-5"),
+            &request,
+            Effort::Off.name(),
+            false,
+        );
+        assert_eq!(off["output_config"]["effort"], "low");
+        assert_eq!(off["thinking"]["type"], "disabled");
+        let minimal = claude_message(
+            model("claude-sonnet-5-5"),
+            &request,
+            Effort::Minimal.name(),
+            false,
+        );
+        assert_eq!(minimal["output_config"]["effort"], "low");
+        assert_eq!(minimal["thinking"]["type"], "between_tools");
+        // Structured results have only been checked with thinking on.
+        assert_eq!(Effort::Off.for_request(true), Effort::Low);
+        assert_eq!(Effort::Minimal.for_request(true), Effort::Low);
+        assert_eq!(Effort::Off.for_request(false), Effort::Off);
+    }
+
+    #[test]
     fn claude_fast_is_opt_in_and_keeps_the_model_id() {
         let request = TextRequest {
             instructions: "Clean".into(),
@@ -932,7 +1042,6 @@ mod tests {
             result: false,
         };
         for model in catalog(CLAUDE).1 {
-            assert_eq!(model.efforts, [Effort::Low, Effort::Medium, Effort::High]);
             let standard = claude_message(&model, &request, "low", false);
             assert!(standard.get("speed").is_none());
             let fast = claude_message(&model, &request, "low", true);
