@@ -239,7 +239,7 @@ mod tests {
         let (public, sign) = signer();
         let (_, other) = signer();
         let mut raw: serde_json::Value = serde_json::from_slice(&catalogue_at(1000)).unwrap();
-        raw["claude_models"] = serde_json::json!({"updated":"2027-01-01"});
+        raw["model_manifest"] = serde_json::json!({"updated":"2027-01-01"});
         let mut added = raw["models"][0].clone();
         added["id"] = "next_speech".into();
         added["file"] = "next-speech.gguf".into();
@@ -274,7 +274,7 @@ mod tests {
             .unwrap();
         assert!(!added.installed && added.downloading.is_none());
         assert_eq!(
-            crate::models::claude_models().unwrap()["updated"],
+            crate::models::model_manifest().unwrap()["updated"],
             "2027-01-01"
         );
         let next = catalogue_at(1001);

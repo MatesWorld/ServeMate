@@ -13,6 +13,7 @@ pub mod codex;
 pub mod install;
 pub mod instructions;
 pub mod local;
+pub mod manifest;
 pub mod result;
 mod standby;
 mod usage;

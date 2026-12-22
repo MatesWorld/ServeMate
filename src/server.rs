@@ -29,8 +29,8 @@ use crate::tls::Tls;
 /// what they are.
 const FIRST_ASK: Duration = Duration::from_secs(2);
 
-/// Only poll quickly for accounts that supply live model lists. Claude
-/// models arrive in the signed catalogue, which triggers its own refresh.
+/// Only poll quickly for accounts that supply live model lists. Claude Code
+/// is asked for its models once an hour, whenever a status is.
 fn refresh_after(providers: &[ProviderStatus]) -> Duration {
     let ready = |id| providers.iter().any(|p| p.id == id && p.ready);
     if ready(chatgpt::ID) {
@@ -537,7 +537,12 @@ impl Server {
             let provider = text.iter().find(|provider| provider.id == choice.provider);
             let model = choice
                 .model
-                .or_else(|| provider.and_then(|provider| provider.default_model.clone()));
+                .or_else(|| provider.and_then(|provider| provider.default_model.clone()))
+                // A short name such as `opus` is shown as the model it runs.
+                .map(|model| match choice.provider.as_str() {
+                    claude_code::ID => self.text.claude_code.exact_model(Some(&model)),
+                    _ => model,
+                });
             let (kind, own) = if choice.provider == local::ID {
                 let own = model
                     .as_deref()

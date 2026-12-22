@@ -280,7 +280,7 @@ pub struct Catalogue {
     /// Every model listed that runs here, including deprecated models.
     models: Vec<Arc<ModelFile>>,
     pub plan: PlanCard,
-    claude_models: Option<serde_json::Value>,
+    model_manifest: Option<serde_json::Value>,
     /// Whether this is an app-managed server's (see [`set_app_managed`]).
     #[serde(skip)]
     app_managed: bool,
@@ -404,10 +404,11 @@ impl Catalogue {
     }
 }
 
-/// Claude Code has no account model list. Its updates travel in the same
-/// signed catalogue as the local models.
-pub fn claude_models() -> Option<serde_json::Value> {
-    catalogue().claude_models.clone()
+/// The models of Claude Code and the API keys, when the catalogue in use
+/// brings a list of them (see `text/manifest.rs`). Its updates travel in the
+/// same signed catalogue as the local models.
+pub fn model_manifest() -> Option<serde_json::Value> {
+    catalogue().model_manifest.clone()
 }
 
 /// The catalogue in use: the one built into the server (`catalogue.json`),
@@ -479,7 +480,7 @@ fn with_online_models(online: &str) -> anyhow::Result<Catalogue> {
         models.extend(added);
     }
     merged["version"] = published["version"].clone();
-    merged["claude_models"] = published["claude_models"].clone();
+    merged["model_manifest"] = published["model_manifest"].clone();
     Catalogue::read_for(&merged.to_string(), true)
 }
 
@@ -1078,12 +1079,12 @@ mod tests {
         models.push(other);
         online["speech_default"]["model"] = "cohere_transcribe_3".into();
         online["version"] = 1000.into();
-        online["claude_models"] = serde_json::json!({"updated": "2027-05-01"});
+        online["model_manifest"] = serde_json::json!({"updated": "2027-05-01"});
 
         let merged = with_online_models(&online.to_string()).unwrap();
         assert!(merged.app_managed && merged.version == 1000);
         assert_eq!(
-            merged.claude_models.as_ref().unwrap()["updated"],
+            merged.model_manifest.as_ref().unwrap()["updated"],
             "2027-05-01"
         );
         assert_eq!(merged.speech_default.model, "cohere_transcribe_2_nano");

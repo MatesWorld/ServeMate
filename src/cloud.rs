@@ -3,8 +3,8 @@
 use crate::config::{Effort, Settings};
 use crate::problem::{Problem, ServerError};
 use crate::text::{
-    result, Action, GeneratedText, ModelInfo, ProviderKind, ProviderStatus, Reply, TextRequest,
-    TokenUsage,
+    manifest, result, Action, GeneratedText, ModelInfo, ProviderKind, ProviderStatus, Reply,
+    TextRequest, TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -52,7 +52,9 @@ pub struct Preferences {
     pub codex_model: Option<String>,
     pub api_models: BTreeMap<String, String>,
     pub efforts: BTreeMap<String, Effort>,
-    fast_models: BTreeMap<String, BTreeSet<String>>,
+    // Fast is on wherever a model offers it. These are the models a person
+    // set back to normal speed, by provider.
+    normal_speed: BTreeMap<String, BTreeSet<String>>,
     // Only the presence of a key. The secret itself belongs to the OS.
     pub stored: Vec<String>,
 }
@@ -68,7 +70,7 @@ impl Default for Preferences {
             codex_model: None,
             api_models: BTreeMap::new(),
             efforts: BTreeMap::new(),
-            fast_models: BTreeMap::new(),
+            normal_speed: BTreeMap::new(),
             stored: Vec::new(),
         }
     }
@@ -107,18 +109,23 @@ impl Change {
 }
 
 impl Preferences {
+    /// Whether `model` answers in Fast where its provider offers that: it
+    /// does, unless a person chose normal speed for it.
     pub fn fast_for(&self, provider: &str, model: &str) -> bool {
-        self.fast_models
+        !self
+            .normal_speed
             .get(provider)
-            .is_some_and(|enabled| enabled.contains(model))
+            .is_some_and(|normal| normal.contains(model))
     }
 
     pub fn set_fast(&mut self, provider: &str, model: &str, on: bool) {
-        let enabled = self.fast_models.entry(provider.to_owned()).or_default();
-        if on {
-            enabled.insert(model.to_owned());
-        } else {
-            enabled.remove(model);
+        if !on {
+            self.normal_speed
+                .entry(provider.to_owned())
+                .or_default()
+                .insert(model.to_owned());
+        } else if let Some(normal) = self.normal_speed.get_mut(provider) {
+            normal.remove(model);
         }
     }
 
@@ -213,11 +220,12 @@ impl Preferences {
     pub fn statuses(&self) -> Vec<ProviderStatus> {
         APIS.into_iter()
             .map(|id| {
-                let (name, models) = catalog(id);
+                let (name, models, default) = catalog(id);
                 let selected = self
                     .api_models
                     .get(id)
                     .and_then(|v| models.iter().find(|m| &m.id == v))
+                    .or_else(|| models.iter().find(|m| m.id == default))
                     .unwrap_or(&models[0]);
                 let ready = self.stored.iter().any(|s| s == id);
                 ProviderStatus {
@@ -247,68 +255,31 @@ impl Preferences {
     }
 }
 
-fn catalog(id: &str) -> (&'static str, Vec<ModelInfo>) {
-    use Effort::*;
-    let model = |id: &str, name: &str, fast, efforts: Vec<Effort>| ModelInfo {
-        id: id.into(),
-        name: name.into(),
-        fast,
-        efforts,
-    };
-    // Keep interactive cleanup within its time and token budget.
-    let all = vec![Low, Medium, High];
-    match id {
-        OPENAI => (
-            "ChatGPT",
-            vec![
-                model("gpt-6.3-astra", "GPT-6.3 Astra", true, all.clone()),
-                model("gpt-6.2-sol", "GPT-6.2 Sol", true, all.clone()),
-                model(
-                    "gpt-6.1-terra",
-                    "GPT-6.1 Terra",
-                    true,
-                    vec![Off, Low, Medium, High],
-                ),
-            ],
-        ),
-        CLAUDE => (
-            "Claude",
-            vec![
-                model(
-                    "claude-haiku-5-5",
-                    "Haiku 5.5",
-                    false,
-                    vec![Off, Low, Medium, High],
-                ),
-                model("claude-opus-5-5", "Opus 5.5", true, all.clone()),
-                model(
-                    "claude-sonnet-5-5",
-                    "Sonnet 5.5",
-                    false,
-                    vec![Minimal, Low, Medium, High],
-                ),
-                model("claude-fable-5-2", "Fable 5.2", true, all),
-            ],
-        ),
-        GEMINI => (
-            "Gemini",
-            vec![
-                model(
-                    "gemini-3.8-flash",
-                    "Gemini 3.8 Flash",
-                    false,
-                    vec![Low, Medium, High],
-                ),
-                model(
-                    "gemini-3.5-flash-lite",
-                    "Gemini 3.5 Flash-Lite",
-                    false,
-                    vec![Low, Medium, High],
-                ),
-            ],
-        ),
+/// A provider's name, its models from the newest trusted list (see
+/// `text/manifest.rs`), and the one a request without a choice runs.
+fn catalog(id: &str) -> (&'static str, Vec<ModelInfo>, String) {
+    let name = match id {
+        OPENAI => "ChatGPT",
+        CLAUDE => "Claude",
+        GEMINI => "Gemini",
         _ => unreachable!(),
-    }
+    };
+    let listed = manifest::provider(id);
+    let default = listed
+        .model(listed.default_name())
+        .map_or(&listed.models[0].id, |model| &model.id)
+        .clone();
+    let models = listed
+        .models
+        .into_iter()
+        .map(|model| ModelInfo {
+            id: model.id,
+            name: model.name,
+            fast: model.fast,
+            efforts: model.efforts,
+        })
+        .collect();
+    (name, models, default)
 }
 
 fn unavailable() -> ServerError {
@@ -341,7 +312,6 @@ fn update_key_choices(cfg: &mut crate::config::Config, id: &str, stored: bool) {
         cfg.cloud.speech = Some(Route::Local);
     }
     cfg.cleanup.take_if(|choice| choice.provider == id);
-    cfg.cloud.fast_models.remove(id);
 }
 
 pub async fn save(settings: &Settings, id: String, key: Option<String>) -> Result<()> {
@@ -783,14 +753,19 @@ mod tests {
         );
         let apply =
             |p: &mut Preferences, v| p.apply(serde_json::from_value(v).unwrap(), &p.statuses());
-        assert!(apply(&mut prefs, json!({"provider":CLAUDE,"fast":true})).is_err());
+        assert!(apply(&mut prefs, json!({"provider":CLAUDE,"fast":false})).is_err());
+        // Fast is on where a model offers it, until normal speed is chosen.
+        assert!(!status(&prefs, CLAUDE).fast);
+        assert!(status(&prefs, OPENAI).fast);
         apply(
             &mut prefs,
-            json!({"provider":CLAUDE,"model":"claude-opus-5-5","fast":true,"effort":"high"}),
+            json!({"provider":CLAUDE,"model":"claude-opus-5-5","effort":"high"}),
         )
         .unwrap();
         assert!(status(&prefs, CLAUDE).fast);
-        assert!(!status(&prefs, OPENAI).fast);
+        apply(&mut prefs, json!({"provider":CLAUDE,"fast":false})).unwrap();
+        assert!(!status(&prefs, CLAUDE).fast);
+        assert!(status(&prefs, OPENAI).fast);
         assert!(apply(&mut prefs, json!({"provider":GEMINI,"effort":"ultra"})).is_err());
         assert!(apply(
             &mut prefs,
@@ -805,17 +780,17 @@ mod tests {
         assert_eq!(status(&prefs, OPENAI).effort, Some(Effort::Low));
     }
     #[test]
-    fn fast_does_not_follow_a_switch_to_another_model() {
+    fn normal_speed_does_not_follow_a_switch_to_another_model() {
         let mut prefs = Preferences::default();
         for (id, a, b) in [
             (CLAUDE, "claude-opus-5-5", "claude-fable-5-2"),
             (OPENAI, "gpt-6.3-astra", "gpt-6.2-sol"),
         ] {
             for (model, enable, expected) in [
-                (a, Some(true), true),
-                (b, None, false),
-                (a, None, true),
                 (a, Some(false), false),
+                (b, None, true),
+                (a, None, false),
+                (a, Some(true), true),
             ] {
                 let change = json!({"provider":id,"model":model,"fast":enable});
                 prefs
@@ -1034,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_fast_is_opt_in_and_keeps_the_model_id() {
+    fn claude_fast_is_sent_only_where_offered_and_keeps_the_model_id() {
         let request = TextRequest {
             instructions: "Clean".into(),
             input: "Test".into(),

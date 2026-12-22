@@ -45,8 +45,11 @@ import datetime, json, pathlib, sys
 def read(path):
     return json.loads(pathlib.Path(path).read_bytes())
 new = read("src/catalogue.json")
-new["claude_models"] = read("src/text/claude_models.json")
+new["model_manifest"] = read("src/text/model_manifest.json")
 live = read(sys.argv[2]) if pathlib.Path(sys.argv[2]).exists() else {}
+# Servers from before model_manifest read "claude_models". It stays as published.
+if "claude_models" in live:
+    new["claude_models"] = live["claude_models"]
 if new["version"] <= live.get("version", 0):
     sys.exit("Raise the catalogue version above the published version.")
 models = {model["id"]: model for model in new["models"]}
@@ -59,12 +62,20 @@ for key, model in models.items():
     day = model.get("retires")
     if day and day != previous.get(key, {}).get("retires") and day < soonest:
         sys.exit(f"Give {key} at least 30 days before retirement.")
-claude = new["claude_models"]
-old_claude = live.get("claude_models")
-if old_claude and claude != old_claude and claude["updated"] <= old_claude["updated"]:
-    sys.exit("Advance the date in claude_models.json.")
-if claude["default"] not in {m["id"] for m in claude["models"]}:
-    sys.exit("The default Claude model is missing.")
+listed = new["model_manifest"]
+old_listed = live.get("model_manifest")
+if old_listed and listed != old_listed and listed["updated"] <= old_listed["updated"]:
+    sys.exit("Advance the date in model_manifest.json.")
+for key, provider in listed["providers"].items():
+    names = {name for m in provider["models"] for name in [m["id"], *m.get("aliases", [])]}
+    if provider.get("default") not in names:
+        sys.exit(f"The default {key} model is missing.")
+# A saved choice of a published model must keep working.
+for key, provider in (old_listed or {}).get("providers", {}).items():
+    kept = {m["id"] for m in listed["providers"].get(key, {}).get("models", [])}
+    for model in provider["models"]:
+        if model["id"] not in kept:
+            sys.exit(f"Keep {model['id']} in model_manifest.json for the people using it.")
 pathlib.Path(sys.argv[1]).write_bytes(json.dumps(new, indent=2, ensure_ascii=False).encode())
 print(new["version"])
 PY
