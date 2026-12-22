@@ -363,7 +363,7 @@ async fn status(
     Json(
         server
             .status(server.ask_providers().await)
-            .for_caller(&server, &caller),
+            .for_caller(&caller),
     )
 }
 
@@ -440,13 +440,9 @@ impl Follower {
             let providers = self
                 .unless_disconnected(async move { server.known_providers().await })
                 .await?;
-            let status = serde_json::to_string(
-                &self
-                    .server
-                    .status(providers)
-                    .for_caller(&self.server, &self.caller),
-            )
-            .expect("a status is valid JSON");
+            let status =
+                serde_json::to_string(&self.server.status(providers).for_caller(&self.caller))
+                    .expect("a status is valid JSON");
             let seen = self
                 .seen
                 .replace((tokio::time::Instant::now(), status.clone()));
@@ -717,8 +713,9 @@ struct DeviceChange {
     api_credits: bool,
 }
 
-/// The owner, on this computer only, lets a device spend the API credits, or
-/// stops it at once. A device never changes this, not even for itself.
+/// Older apps switched a device's use of the API credits here. Every paired
+/// device uses the owner's API choices now, so there is nothing to turn on,
+/// and turning it off is refused rather than ignored.
 async fn change_device(
     State(server): State<Arc<Server>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -727,15 +724,21 @@ async fn change_device(
     Json(change): Json<DeviceChange>,
 ) -> Result<StatusCode, Failure> {
     this_computer_only(peer, &headers)?;
-    match server.devices.set_api_credits(&id, change.api_credits) {
-        Ok(true) => Ok(StatusCode::NO_CONTENT),
-        Ok(false) => Err(Failure::new(
+    if !server.devices.has(&id) {
+        return Err(Failure::new(
             StatusCode::NOT_FOUND,
             "unknown_device",
             "no device has that id",
-        )),
-        Err(error) => Err(ServerError::upstream(format!("{error:#}")).into()),
+        ));
     }
+    if !change.api_credits {
+        return Err(ServerError::new(
+            Problem::BadRequest,
+            "every paired device can use the API choices; remove the device to stop it",
+        )
+        .into());
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -748,10 +751,16 @@ struct GenerateText {
 async fn generate_text(
     State(server): State<Arc<Server>>,
     Extension(caller): Extension<Caller>,
-    Json(body): Json<GenerateText>,
+    Json(mut body): Json<GenerateText>,
 ) -> Result<Json<GeneratedText>, Failure> {
-    if cloud::APIS.contains(&body.provider.as_str()) && !server.spends_credits(&caller) {
-        return Err(not_the_owner());
+    if cloud::APIS.contains(&body.provider.as_str()) {
+        if !server.may_clean_with(&caller, &body.provider) {
+            return Err(not_the_owner());
+        }
+        // The API model is the owner's choice, whatever a device asks for.
+        if caller != Caller::Owner {
+            body.request.model = server.settings.get().cleanup.and_then(|c| c.model);
+        }
     }
     let text = server.generate_text(&body.provider, body.request).await?;
     Ok(Json(text))
@@ -788,8 +797,8 @@ async fn api_key(
 }
 
 /// Transcribes a recording with one of the owner's API keys: for TalkMate on
-/// this computer, and for a device the owner let spend those credits. The
-/// key stays here; the device sends only audio.
+/// this computer, and for a paired device while the owner's speech choice is
+/// that provider. The key stays here; the device sends only audio.
 async fn api_dictate(
     State(server): State<Arc<Server>>,
     Extension(caller): Extension<Caller>,
@@ -800,7 +809,7 @@ async fn api_dictate(
 ) -> Result<Json<GeneratedText>, Failure> {
     match &caller {
         Caller::Owner => this_computer_only(peer, &headers)?,
-        Caller::Device(_) if server.spends_credits(&caller) => {}
+        Caller::Device(_) if server.may_transcribe_with(&caller, &id) => {}
         Caller::Device(_) => return Err(not_the_owner()),
     }
     let text = cloud::transcribe(&server.settings, &id, audio).await?;
@@ -903,7 +912,7 @@ async fn warm(
             None => {}
         }
     } else if cloud::APIS.contains(&request.provider.as_str()) {
-        if request.preconnect && server.spends_credits(&caller) {
+        if request.preconnect && server.may_clean_with(&caller, &request.provider) {
             tokio::spawn(async move {
                 cloud::warm(&server.settings, &request.provider).await;
             });
@@ -1126,19 +1135,19 @@ async fn change_settings(
                 .get()
                 .cleanup
                 .is_some_and(|c| cloud::APIS.contains(&c.provider.as_str())));
-    // A device the owner let spend the API credits may choose them too. Any
-    // device may go back to the computer's own speech models.
-    let spends = server.spends_credits(&caller);
+    // Only the owner chooses or changes what spends API credits. Any device
+    // may go back to the computer's own speech models.
     let paid_speech = change
         .cloud
         .as_ref()
         .is_some_and(|cloud| !cloud.only_local_speech());
     if ((change.cleanup_model.as_deref().is_some_and(is_custom)
         || change.speech_model.as_deref().is_some_and(is_custom))
-        && caller != Caller::Owner)
-        || ((paid || paid_speech) && !spends)
-        || ((change.instructions.is_some() || change.claude_fast.is_some())
-            && caller != Caller::Owner)
+        || paid
+        || paid_speech
+        || change.instructions.is_some()
+        || change.claude_fast.is_some())
+        && caller != Caller::Owner
     {
         return Err(not_the_owner());
     }
@@ -1281,7 +1290,7 @@ async fn change_settings(
     } else {
         server.known_providers().await
     };
-    Ok(Json(server.status(providers).for_caller(&server, &caller)))
+    Ok(Json(server.status(providers).for_caller(&caller)))
 }
 
 /// Notes an app or website a dictation goes to, for the owner to choose its
@@ -1312,7 +1321,7 @@ async fn check_providers(
         server.ask_providers(),
         server.text.installs.refresh_latest_now(),
     );
-    Json(server.status(providers).for_caller(&server, &caller))
+    Json(server.status(providers).for_caller(&caller))
 }
 
 #[derive(Serialize)]
@@ -2276,18 +2285,8 @@ mod tests {
             "",
         )
         .await;
-        assert_eq!(status["cloud"]["stored"], serde_json::json!([]));
-        assert!(status["cleanup"].is_null());
-        assert!(!status["text"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["id"] == cloud::CLAUDE));
+        assert_eq!(status["cleanup"]["provider"], cloud::CLAUDE);
         for (path, body) in [
-            (
-                "/v1/text",
-                r#"{"provider":"claude_api","model":"claude-haiku-5-5","input":"test","instructions":"test"}"#,
-            ),
             ("/v1/settings", r#"{"cleanup_provider":"claude_api"}"#),
             (
                 "/v1/text",
@@ -2326,15 +2325,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_owner_here_lets_a_device_spend_api_credits_until_revoked() {
+    async fn a_paired_device_uses_the_owners_api_choices_and_never_changes_them() {
         let dir = tempfile::tempdir().unwrap();
         let server = server(dir.path());
         let (phone, phone_key) = add_device(&server, "Phone").await;
-        let (_, other_key) = add_device(&server, "Other phone").await;
         server
             .settings
             .update(|cfg| {
-                cfg.cloud.stored.push(cloud::CLAUDE.into());
+                cfg.cloud.stored = cloud::APIS.map(String::from).to_vec();
                 cfg.cloud.speech = Some(cloud::Route::OpenaiApi);
                 cfg.cleanup = Some(CleanupChoice {
                     provider: cloud::CLAUDE.into(),
@@ -2342,159 +2340,118 @@ mod tests {
                 });
             })
             .unwrap();
-        let grant = |on: bool| format!(r#"{{"api_credits":{on}}}"#);
-        let path = format!("/v1/devices/{phone}");
-        // Off for every new device, and shown to the owner.
-        let (_, status) = call(&server, "GET", "/v1/status", None, HERE, "").await;
-        assert!(status["devices"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|d| d["api_credits"] == false));
-        // A device cannot grant it, not even to itself; nor can the Server Key elsewhere.
-        for key in [&phone_key, &other_key] {
-            let (code, body) =
-                call(&server, "PUT", &path, Some(key), ELSEWHERE, &grant(true)).await;
-            assert_eq!(code, StatusCode::FORBIDDEN);
-            assert_eq!(body["error"]["problem"], "owner_only");
-        }
-        let owner_key = server.settings.get().key;
-        let (code, body) = call(
-            &server,
-            "PUT",
-            &path,
-            Some(&owner_key),
-            ELSEWHERE,
-            &grant(true),
-        )
-        .await;
-        assert_eq!(code, StatusCode::FORBIDDEN);
-        assert_eq!(body["error"]["problem"], "this_computer_only");
-        assert!(!server.devices.uses_api_credits(&phone));
-        let text = r#"{"provider":"claude_api","input":"test","instructions":"test"}"#;
-        let dictate = r#"{"audio":"AQI=","smart":false}"#;
-        let paid_speech = r#"{"cloud":{"speech":"openai_api"}}"#;
-        let refused = |key: String| {
-            let server = Arc::clone(&server);
-            async move {
-                for (method, path, body) in [
-                    ("POST", "/v1/text", text),
-                    ("POST", "/v1/text/result", text),
-                    ("POST", "/v1/api/openai_api/dictate", dictate),
-                    (
-                        "PUT",
-                        "/v1/settings",
-                        r#"{"cleanup_provider":"claude_api"}"#,
-                    ),
-                    ("PUT", "/v1/settings", paid_speech),
-                ] {
-                    let (code, reply) =
-                        call(&server, method, path, Some(&key), ELSEWHERE, body).await;
-                    assert_eq!(code, StatusCode::FORBIDDEN, "{path} {body}");
-                    assert_eq!(reply["error"]["problem"], "owner_only");
-                }
-                let (_, status) =
-                    call(&server, "GET", "/v1/status", Some(&key), ELSEWHERE, "").await;
-                assert!(status["cleanup"].is_null());
-                assert_eq!(status["cloud"]["stored"], serde_json::json!([]));
-            }
+        let ask = |method: &'static str, path: &'static str, body: &'static str| {
+            let (server, key) = (Arc::clone(&server), phone_key.clone());
+            async move { call(&server, method, path, Some(&key), ELSEWHERE, body).await }
         };
-        refused(phone_key.clone()).await;
-        let (_, hidden) = call(
-            &server,
-            "GET",
-            "/v1/status",
-            Some(&phone_key),
-            ELSEWHERE,
-            "",
-        )
-        .await;
-        assert_eq!(
-            hidden["owner_api"],
-            serde_json::json!({"speech": true, "cleanup": true})
-        );
-        assert!(hidden["cloud"]["speech"].is_null());
-        // Going back to the computer's own speech models costs nothing.
-        let (code, _) = call(
-            &server,
-            "PUT",
-            "/v1/settings",
-            Some(&phone_key),
-            ELSEWHERE,
-            r#"{"cloud":{"speech":"local"}}"#,
-        )
-        .await;
-        assert_eq!(code, StatusCode::OK);
-
-        let (code, _) = call(&server, "PUT", &path, None, HERE, &grant(true)).await;
-        assert_eq!(code, StatusCode::NO_CONTENT);
-        let (_, status) = call(
-            &server,
-            "GET",
-            "/v1/status",
-            Some(&phone_key),
-            ELSEWHERE,
-            "",
-        )
-        .await;
+        // It sees the API providers in use, and no other the owner has a key for.
+        let (_, status) = ask("GET", "/v1/status", "").await;
+        assert_eq!(status["cloud"]["speech"], cloud::OPENAI);
         assert_eq!(status["cleanup"]["provider"], cloud::CLAUDE);
-        assert!(status.get("owner_api").is_none());
         assert_eq!(
             status["cloud"]["stored"],
-            serde_json::json!([cloud::CLAUDE])
+            serde_json::json!([cloud::OPENAI, cloud::CLAUDE])
         );
+        let text = status["text"].as_array().unwrap();
+        assert!(text.iter().any(|p| p["id"] == cloud::CLAUDE));
+        assert!(!text.iter().any(|p| p["id"] == cloud::GEMINI));
         assert!(status["devices"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["id"] == phone && d["api_credits"] == true));
-        // Past the permission, the request reaches the key store, which has no key in a test.
+            .all(|d| d["api_credits"] == true));
+
+        // Its work reaches the key store, which has no key in a test. A model
+        // it names is replaced by the owner's.
+        let cleanup =
+            r#"{"provider":"claude_api","model":"unknown","input":"test","instructions":"test"}"#;
+        let audio = r#"{"audio":"AQI=","smart":false}"#;
         for (path, body) in [
-            ("/v1/text", text),
-            ("/v1/text/result", text),
-            ("/v1/api/openai_api/dictate", dictate),
+            ("/v1/text", cleanup),
+            ("/v1/text/result", cleanup),
+            ("/v1/api/openai_api/dictate", audio),
         ] {
-            let (_, reply) = call(&server, "POST", path, Some(&phone_key), ELSEWHERE, body).await;
+            let (_, reply) = ask("POST", path, body).await;
             assert_eq!(reply["error"]["problem"], "not_signed_in", "{path}");
         }
-        let (code, _) = call(
-            &server,
-            "PUT",
-            "/v1/settings",
-            Some(&phone_key),
-            ELSEWHERE,
-            r#"{"cleanup_provider":"claude_api","cleanup_model":"claude-haiku-5-5"}"#,
-        )
-        .await;
-        assert_eq!(code, StatusCode::OK);
-        // Another device stays blocked, and live audio and keys stay the owner's.
-        refused(other_key.clone()).await;
+
+        // Any other provider, every API choice and every key are the owner's.
         for (method, path, body) in [
+            (
+                "POST",
+                "/v1/text",
+                r#"{"provider":"gemini_api","input":"test","instructions":"test"}"#,
+            ),
+            ("POST", "/v1/api/gemini_api/dictate", audio),
+            (
+                "PUT",
+                "/v1/settings",
+                r#"{"cleanup_provider":"claude_api"}"#,
+            ),
+            (
+                "PUT",
+                "/v1/settings",
+                r#"{"cleanup_model":"claude-haiku-5-5"}"#,
+            ),
+            (
+                "PUT",
+                "/v1/settings",
+                r#"{"cloud":{"speech":"gemini_api"}}"#,
+            ),
+            ("PUT", "/v1/settings", r#"{"cloud":{"smart":false}}"#),
+            (
+                "PUT",
+                "/v1/settings",
+                r#"{"cloud":{"provider":"claude_api","model":"claude-haiku-5-5"}}"#,
+            ),
+            ("PUT", "/v1/settings", r#"{"instructions":{}}"#),
             ("PUT", "/v1/api/claude_api/key", r#"{"key":null}"#),
             ("GET", "/v1/api/openai_api/live?delay=low&smart=false", ""),
-            ("PUT", "/v1/settings", r#"{"instructions":{}}"#),
         ] {
-            let (code, _) = call(&server, method, path, Some(&phone_key), ELSEWHERE, body).await;
-            assert_eq!(code, StatusCode::FORBIDDEN, "{path}");
+            let (code, reply) = ask(method, path, body).await;
+            assert_eq!(code, StatusCode::FORBIDDEN, "{path} {body}");
+            assert_eq!(reply["error"]["problem"], "owner_only", "{path} {body}");
         }
+        let config = server.settings.get();
+        assert_eq!(config.cloud.speech, Some(cloud::Route::OpenaiApi));
+        assert!(config.cloud.smart);
+        assert_eq!(config.cleanup.unwrap().model, None);
 
-        // Turned off, the next request is refused at once.
-        let (code, _) = call(&server, "PUT", &path, None, HERE, &grant(false)).await;
-        assert_eq!(code, StatusCode::NO_CONTENT);
-        refused(phone_key).await;
-        let (code, _) = call(
-            &server,
-            "PUT",
-            "/v1/devices/nobody",
-            None,
-            HERE,
-            &grant(true),
-        )
-        .await;
-        assert_eq!(code, StatusCode::NOT_FOUND);
-        for body in ["{}", r#"{"api_credits":true,"name":"x"}"#] {
-            let (code, _) = call(&server, "PUT", &path, None, HERE, body).await;
-            assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+        // Going back to the computer's own speech models costs nothing, and
+        // ends its use of the API.
+        let (code, _) = ask("PUT", "/v1/settings", r#"{"cloud":{"speech":"local"}}"#).await;
+        assert_eq!(code, StatusCode::OK);
+        let (code, _) = ask("POST", "/v1/api/openai_api/dictate", audio).await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+
+        // Removed, it can do nothing more.
+        assert!(server.devices.remove(&phone).unwrap());
+        let (code, _) = ask("POST", "/v1/text", cleanup).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_older_app_cannot_turn_off_a_devices_api_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path());
+        let (phone, phone_key) = add_device(&server, "Phone").await;
+        let path = format!("/v1/devices/{phone}");
+        let (on, off) = (r#"{"api_credits":true}"#, r#"{"api_credits":false}"#);
+        for (path, key, peer, body, expected) in [
+            (path.as_str(), None, HERE, on, StatusCode::NO_CONTENT),
+            (&path, None, HERE, off, StatusCode::BAD_REQUEST),
+            (&path, None, HERE, "{}", StatusCode::UNPROCESSABLE_ENTITY),
+            ("/v1/devices/nobody", None, HERE, on, StatusCode::NOT_FOUND),
+            (
+                &path,
+                Some(phone_key.as_str()),
+                ELSEWHERE,
+                on,
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let (code, _) = call(&server, "PUT", path, key, peer, body).await;
+            assert_eq!(code, expected, "{path} {body}");
         }
     }
 

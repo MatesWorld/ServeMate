@@ -595,7 +595,6 @@ impl Server {
             plan: &catalogue().plan,
             text,
             cloud: config.cloud,
-            owner_api: None,
             speech,
             cleanup,
             writing_style: config.writing_style,
@@ -709,10 +708,6 @@ pub struct Status {
     text: Vec<ProviderStatus>,
     /// The speech model in use.
     cloud: crate::cloud::Preferences,
-    /// A device without permission can show what a change would replace,
-    /// without learning the provider, model, or which keys are present.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    owner_api: Option<OwnerApi>,
     speech: Option<String>,
     /// What cleans up a dictation, when something was chosen.
     cleanup: Option<CleanupStatus>,
@@ -754,20 +749,24 @@ pub struct Status {
 }
 
 impl Server {
-    /// Whether `caller` may spend the owner's API credits: the owner, and a
-    /// device the owner let do so on this computer.
-    pub fn spends_credits(&self, caller: &crate::http::Caller) -> bool {
-        match caller {
-            crate::http::Caller::Owner => true,
-            crate::http::Caller::Device(id) => self.devices.uses_api_credits(id),
-        }
+    /// Whether `caller` may transcribe with the API provider `id`: the owner
+    /// with any, a paired device with the one the owner chose.
+    pub fn may_transcribe_with(&self, caller: &crate::http::Caller, id: &str) -> bool {
+        let chosen = || {
+            self.settings
+                .get()
+                .cloud
+                .speech
+                .and_then(|route| route.api())
+        };
+        *caller == crate::http::Caller::Owner || chosen() == Some(id)
     }
-}
 
-#[derive(Serialize)]
-struct OwnerApi {
-    speech: bool,
-    cleanup: bool,
+    /// The same for cleanup with the API provider `id`.
+    pub fn may_clean_with(&self, caller: &crate::http::Caller, id: &str) -> bool {
+        let chosen = || self.settings.get().cleanup;
+        *caller == crate::http::Caller::Owner || chosen().is_some_and(|c| c.provider == id)
+    }
 }
 
 /// Prefer the catalogue default, but never send a device to download it
@@ -782,9 +781,9 @@ fn fallback_speech(models: &[ModelStatus]) -> String {
 }
 
 impl Status {
-    /// A paired device sees and spends the owner's API credits only once the
-    /// owner allowed it. It never sees a key: the status holds none.
-    pub fn for_caller(mut self, server: &Server, caller: &crate::http::Caller) -> Self {
+    /// A paired device sees only the API providers the owner chose, so it has
+    /// no others to offer. It never sees a key: the status holds none.
+    pub fn for_caller(mut self, caller: &crate::http::Caller) -> Self {
         if !matches!(caller, crate::http::Caller::Owner) {
             self.models.retain(|m| !is_custom(m.id));
             if self.speech.as_deref().is_some_and(is_custom) {
@@ -807,17 +806,12 @@ impl Status {
                 provider.models.retain(|m| !is_custom(&m.id));
                 provider.ready = !provider.models.is_empty();
             }
-        }
-        if !server.spends_credits(caller) {
-            use crate::cloud::Route;
-            let speech = matches!(self.cloud.speech, Some(Route::OpenaiApi | Route::GeminiApi));
-            self.cloud = Default::default();
-            self.text.retain(|p| !crate::cloud::APIS.contains(&p.id));
-            let cleanup = self
-                .cleanup
-                .take_if(|c| crate::cloud::APIS.contains(&c.provider.as_str()))
-                .is_some();
-            self.owner_api = Some(OwnerApi { speech, cleanup });
+            let speech = self.cloud.speech.and_then(|route| route.api());
+            let cleanup = self.cleanup.as_ref().map(|c| c.provider.as_str());
+            let chosen = |id: &str| speech == Some(id) || cleanup == Some(id);
+            self.cloud.stored.retain(|id| chosen(id));
+            self.text
+                .retain(|p| !crate::cloud::APIS.contains(&p.id) || chosen(p.id));
         }
         self
     }
@@ -867,7 +861,7 @@ mod tests {
                 model.installed =
                     model.id == "fluid_speech_pro" || (has_default && model.id == default);
             }
-            let status = status.for_caller(&server, &paired);
+            let status = status.for_caller(&paired);
             assert_eq!(
                 status.speech.as_deref(),
                 Some(if has_default {

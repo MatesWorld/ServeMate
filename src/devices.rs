@@ -71,10 +71,9 @@ pub struct Device {
     pub created: u64,
     /// When it last used the server, to the minute.
     pub active: u64,
-    /// Whether the owner lets it spend the owner's API credits for speech
-    /// and cleanup. Off for every device until the owner turns it on on the
-    /// server's computer. The keys themselves never leave that computer.
-    #[serde(default)]
+    /// Always true: a paired device uses the API choices the owner made. It
+    /// was a permission once, and older clients still read it.
+    #[serde(skip_deserializing, default = "always")]
     pub api_credits: bool,
 }
 
@@ -394,7 +393,7 @@ impl Devices {
             system: system.map(short).filter(|system| !system.is_empty()),
             created: now,
             active: now,
-            api_credits: false,
+            api_credits: true,
         };
         let mut saved = state.saved.clone();
         saved.push(Saved {
@@ -432,33 +431,6 @@ impl Devices {
         Some(id)
     }
 
-    /// Whether device `id` may spend the owner's API credits now.
-    pub fn uses_api_credits(&self, id: &str) -> bool {
-        self.state()
-            .saved
-            .iter()
-            .any(|saved| saved.device.id == id && saved.device.api_credits)
-    }
-
-    /// Lets device `id` spend the owner's API credits, or stops it at once.
-    /// False when no device has that id.
-    pub fn set_api_credits(&self, id: &str, on: bool) -> anyhow::Result<bool> {
-        let mut state = self.state();
-        let mut saved = state.saved.clone();
-        let Some(found) = saved.iter_mut().find(|saved| saved.device.id == id) else {
-            return Ok(false);
-        };
-        if found.device.api_credits == on {
-            return Ok(true);
-        }
-        found.device.api_credits = on;
-        self.home.write(DEVICES_FILE, &saved)?;
-        state.saved = saved;
-        drop(state);
-        self.changes.tell();
-        Ok(true)
-    }
-
     /// Forgets a device: its key stops working at once. False when no device
     /// has that id.
     pub fn remove(&self, id: &str) -> anyhow::Result<bool> {
@@ -479,6 +451,10 @@ impl Devices {
 /// `text` as a device gives its name or system: trimmed and short.
 fn short(text: &str) -> String {
     text.trim().chars().take(NAME_CHARACTERS).collect()
+}
+
+fn always() -> bool {
+    true
 }
 
 fn sha256(key: &str) -> String {
@@ -505,27 +481,14 @@ mod tests {
     }
 
     #[test]
-    fn api_credits_start_off_outlive_a_restart_and_end_with_the_device() {
-        let dir = tempfile::tempdir().unwrap();
-        let devices = devices(dir.path());
-        let (device, _) = pair(&devices, &devices.start_pairing().secret).unwrap();
-        assert!(!device.api_credits);
-        assert!(!devices.uses_api_credits(&device.id));
-        assert!(devices.set_api_credits(&device.id, true).unwrap());
-        let reopened = self::devices(dir.path());
-        assert!(reopened.uses_api_credits(&device.id));
-        assert!(reopened.list()[0].api_credits);
-        assert!(reopened.set_api_credits(&device.id, false).unwrap());
-        assert!(!reopened.uses_api_credits(&device.id));
-        assert!(reopened.set_api_credits(&device.id, true).unwrap());
-        assert!(reopened.remove(&device.id).unwrap());
-        assert!(!reopened.uses_api_credits(&device.id));
-        assert!(!reopened.set_api_credits(&device.id, true).unwrap());
-        // A device saved before the permission existed reads as not allowed.
-        let old: Device =
-            serde_json::from_str(r#"{"id":"a","name":"b","kind":"phone","created":1,"active":1}"#)
-                .unwrap();
-        assert!(!old.api_credits);
+    fn a_device_saved_without_the_old_api_permission_has_it_now() {
+        for saved in ["", r#","api_credits":false"#] {
+            let device: Device = serde_json::from_str(&format!(
+                r#"{{"id":"a","name":"b","kind":"phone","created":1,"active":1{saved}}}"#
+            ))
+            .unwrap();
+            assert!(device.api_credits);
+        }
     }
 
     #[test]

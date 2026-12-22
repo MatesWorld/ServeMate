@@ -29,6 +29,17 @@ pub enum Route {
     GeminiApi,
 }
 
+impl Route {
+    /// The API provider this route spends credits with, if any.
+    pub fn api(self) -> Option<&'static str> {
+        match self {
+            Route::OpenaiApi => Some(OPENAI),
+            Route::GeminiApi => Some(GEMINI),
+            Route::Local | Route::Codex | Route::Antigravity => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Delay {
