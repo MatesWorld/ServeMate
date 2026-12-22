@@ -1254,11 +1254,7 @@ async fn change_settings(
             config.auto_detect_language = auto;
         }
         if let Some(fast) = change.claude_fast {
-            let model = config
-                .claude_model
-                .clone()
-                .unwrap_or_else(|| server.text.claude_code.default_name());
-            config.cloud.set_fast(claude_code::ID, &model, fast);
+            server.text.claude_code.choose_speed(config, fast);
         }
         if let Some(effort) = change.claude_effort {
             config.claude_effort = effort;
@@ -2024,16 +2020,17 @@ mod tests {
         let (_, status) =
             put(r#"{"cleanup_provider":"claude_code","cleanup_model":"sonnet"}"#).await;
         assert_eq!(status["cleanup"]["kind"], "chat");
-        assert_eq!(status["cleanup"]["model"], "sonnet");
+        // A short name is shown as the exact model it runs.
+        assert_eq!(status["cleanup"]["model"], "claude-sonnet-5-5");
         // The model stays while its provider does, and goes with it.
         let (_, status) = put(r#"{"cleanup_provider":"claude_code"}"#).await;
-        assert_eq!(status["cleanup"]["model"], "sonnet");
+        assert_eq!(status["cleanup"]["model"], "claude-sonnet-5-5");
         let (_, status) = put(r#"{"cleanup_provider":"chatgpt"}"#).await;
-        assert_ne!(status["cleanup"]["model"], "sonnet");
+        assert_ne!(status["cleanup"]["model"], "claude-sonnet-5-5");
         put(r#"{"cleanup_provider":"claude_code","cleanup_model":"sonnet"}"#).await;
         // Without a chosen model, the provider's own default is named.
         let (_, status) = put(r#"{"cleanup_model":""}"#).await;
-        assert_eq!(status["cleanup"]["model"], "opus");
+        assert_eq!(status["cleanup"]["model"], "claude-opus-5-5");
         // The style stays when the cleanup changes.
         assert_eq!(status["writing_style"], "formal");
 
@@ -2203,7 +2200,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let server = server(dir.path());
         let (_, device_key) = add_device(&server, "Alex's iPhone").await;
-        let words = r#"{"instructions":{"base":"Fix this dictation.","formal":""},"claude_fast":true,"claude_effort":"xhigh"}"#;
+        let words = r#"{"instructions":{"base":"Fix this dictation.","formal":""},"claude_fast":false,"claude_effort":"xhigh"}"#;
         // Every device is cleaned up with them: the owner's to change.
         let (status, _) = call(
             &server,
@@ -2222,7 +2219,8 @@ mod tests {
             .as_str()
             .is_some_and(|own| own.starts_with("Writing style: formal")));
         let config = server.settings.get();
-        assert!(config.cloud.fast_for(claude_code::ID, "opus"));
+        assert!(!config.cloud.fast_for(claude_code::ID, "claude-opus-5-5"));
+        assert!(config.cloud.fast_for(claude_code::ID, "claude-fable-5-2"));
         assert_eq!(config.claude_effort, Effort::Xhigh);
         assert_eq!(config.chatgpt_effort, Effort::Low);
         let own = status["own_instructions"]["base"].as_str().unwrap();

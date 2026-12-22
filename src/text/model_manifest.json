@@ -1,0 +1,85 @@
+{
+  "updated": "2026-12-22",
+  "providers": {
+    "claude_code": {
+      "default": "opus",
+      "models": [
+        { "id": "claude-haiku-5-5", "name": "Haiku 5.5", "aliases": ["haiku"] },
+        { "id": "claude-sonnet-5-5", "name": "Sonnet 5.5", "aliases": ["sonnet"] },
+        { "id": "claude-opus-5-5", "name": "Opus 5.5", "aliases": ["opus"], "fast": true },
+        {
+          "id": "claude-fable-5-2",
+          "name": "Fable 5.2",
+          "aliases": ["fable"],
+          "fast": true,
+          "plan_check": true
+        }
+      ]
+    },
+    "openai_api": {
+      "default": "gpt-6.3-astra",
+      "models": [
+        {
+          "id": "gpt-6.3-astra",
+          "name": "GPT-6.3 Astra",
+          "fast": true,
+          "efforts": ["low", "medium", "high"]
+        },
+        {
+          "id": "gpt-6.2-sol",
+          "name": "GPT-6.2 Sol",
+          "fast": true,
+          "efforts": ["low", "medium", "high"]
+        },
+        {
+          "id": "gpt-6.1-terra",
+          "name": "GPT-6.1 Terra",
+          "fast": true,
+          "efforts": ["off", "low", "medium", "high"]
+        }
+      ]
+    },
+    "claude_api": {
+      "default": "claude-haiku-5-5",
+      "models": [
+        {
+          "id": "claude-haiku-5-5",
+          "name": "Haiku 5.5",
+          "efforts": ["off", "low", "medium", "high"]
+        },
+        {
+          "id": "claude-opus-5-5",
+          "name": "Opus 5.5",
+          "fast": true,
+          "efforts": ["low", "medium", "high"]
+        },
+        {
+          "id": "claude-sonnet-5-5",
+          "name": "Sonnet 5.5",
+          "efforts": ["minimal", "low", "medium", "high"]
+        },
+        {
+          "id": "claude-fable-5-2",
+          "name": "Fable 5.2",
+          "fast": true,
+          "efforts": ["low", "medium", "high"]
+        }
+      ]
+    },
+    "gemini_api": {
+      "default": "gemini-3.8-flash",
+      "models": [
+        {
+          "id": "gemini-3.8-flash",
+          "name": "Gemini 3.8 Flash",
+          "efforts": ["low", "medium", "high"]
+        },
+        {
+          "id": "gemini-3.5-flash-lite",
+          "name": "Gemini 3.5 Flash-Lite",
+          "efforts": ["low", "medium", "high"]
+        }
+      ]
+    }
+  }
+}

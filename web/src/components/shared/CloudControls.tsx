@@ -401,14 +401,16 @@ export function Fast({
     return null;
   const tip = api(p.id)
     ? "cost"
-    : p.fast_allowed
-      ? "credits"
-      : p.fast_refused
-        ? "refused"
-        : "unavailable";
+    : p.id === "codex"
+      ? null
+      : p.fast_allowed
+        ? "credits"
+        : p.fast_refused
+          ? "refused"
+          : "unavailable";
   return (
     <div className="mt-2 flex items-center gap-1 border-t border-border pt-2 text-xs">
-      <InfoTooltip>{t(tip)}</InfoTooltip>
+      {tip && <InfoTooltip>{t(tip)}</InfoTooltip>}
       <div className="min-w-0 grow">
         <Segments
           label={t("speed")}
@@ -420,15 +422,15 @@ export function Fast({
           ]}
           change={(id) =>
             change(
-              api(p.id)
-                ? {
+              p.id === "claude_code"
+                ? { claude_fast: id === "fast" }
+                : {
                     cloud: {
                       provider: p.id,
                       model: model ?? p.default_model ?? undefined,
                       fast: id === "fast",
                     },
-                  }
-                : { claude_fast: id === "fast" },
+                  },
             )
           }
         />

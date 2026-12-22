@@ -68,6 +68,7 @@ impl Codex {
             {
                 status.default_model = Some(model.id.clone());
                 status.effort = Some(config.effort_for(ID, model));
+                status.fast = model.fast && config.fast_for(ID, &model.id);
             }
         }
         status
@@ -205,13 +206,14 @@ impl Codex {
             )
             .ok_or_else(|| TextError::new(Problem::UnknownModel, "Unknown Codex model"))?;
             let effort = prefs.effort_for(ID, info);
+            let fast = info.fast && prefs.fast_for(ID, &info.id);
             let model = info.id.clone();
             let cleaner = match waiting {
                 Some(cleaner) if prepared => cleaner,
                 _ => codex::prepare_cleanup(self.settings.home()).await?,
             };
             log::info!(
-                "cleanup codex: prepared={prepared} setup_ms={}",
+                "cleanup codex: prepared={prepared} fast={fast} setup_ms={}",
                 started.elapsed().as_millis()
             );
             cleaner
@@ -220,6 +222,7 @@ impl Codex {
                     &request.input,
                     &model,
                     effort,
+                    fast,
                     request.result,
                 )
                 .await
@@ -318,7 +321,8 @@ fn status_for(known: Known) -> ProviderStatus {
         default_model: Some(MODEL.to_string()),
         dictation_model,
         fast: false,
-        fast_allowed: false,
+        // Fast is part of the ChatGPT plan: any signed-in account may use it.
+        fast_allowed: problem.is_none(),
         fast_refused: false,
         effort: None,
         version: None,

@@ -25,6 +25,8 @@ pub const MODEL: &str = "gpt-6.3-astra";
 pub const MODEL_NAME: &str = "GPT-6.3 Astra";
 /// Where a person gets Codex CLI.
 pub const INSTALL_PAGE: &str = "https://openai.com/codex";
+/// Codex's name for the service tier it shows as Fast.
+const FAST_TIER: &str = "priority";
 /// How the `result` form reaches Codex: as the schema of its final reply,
 /// which needs no tool and no second model call.
 const RESULT_NOTE: &str =
@@ -393,20 +395,23 @@ impl Cleaner {
         input: &str,
         model: &str,
         effort: Effort,
+        fast: bool,
         form: bool,
     ) -> Result<GeneratedText> {
-        if !self
+        let Some(offered) = self
             .1
             .iter()
-            .any(|one| one.id == model && one.efforts.contains(&effort))
-        {
+            .find(|one| one.id == model && one.efforts.contains(&effort))
+        else {
             return Err(ServerError::new(
                 Problem::UnknownModel,
                 "Codex does not offer that model and effort",
             ));
-        }
+        };
+        // Fast only where this process's Codex offers it.
+        let fast = fast && offered.fast;
         self.0
-            .complete_with(instructions, input, model, effort, form)
+            .complete_with(instructions, input, model, effort, fast, form)
             .await
     }
 }
@@ -556,20 +561,24 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Harness<R, W> {
         })
     }
 
-    async fn start_thread(&mut self, instructions: &str, model: &str) -> Result<String> {
-        let thread = self
-            .call(
-                4,
-                "thread/start",
-                json!({
-                    "ephemeral": true,
-                    "approvalPolicy": "never",
-                    "sandbox": "read-only",
-                    "model": model,
-                    "baseInstructions": instructions,
-                }),
-            )
-            .await?;
+    async fn start_thread(
+        &mut self,
+        instructions: &str,
+        model: &str,
+        fast: bool,
+    ) -> Result<String> {
+        let mut params = json!({
+            "ephemeral": true,
+            "approvalPolicy": "never",
+            "sandbox": "read-only",
+            "model": model,
+            "baseInstructions": instructions,
+        });
+        // Left out, the thread runs at normal speed.
+        if fast {
+            params["serviceTier"] = FAST_TIER.into();
+        }
+        let thread = self.call(4, "thread/start", params).await?;
         if thread["model"] != model || thread["modelProvider"] != "openai" {
             return Err(failed());
         }
@@ -629,7 +638,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Harness<R, W> {
     }
 
     async fn transcribe(&mut self, recording: Recording) -> Result<GeneratedText> {
-        let thread_id = self.start_thread(&recording.instructions, MODEL).await?;
+        let thread_id = self
+            .start_thread(&recording.instructions, MODEL, false)
+            .await?;
         let audio = format!("data:audio/wav;base64,{}", wav_base64(&recording.audio)?);
         let params = json!({
             "threadId": thread_id,
@@ -651,7 +662,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Harness<R, W> {
 
     #[cfg(test)]
     async fn complete_text(&mut self, instructions: &str, input: &str) -> Result<GeneratedText> {
-        self.complete_with(instructions, input, MODEL, Effort::Low, false)
+        self.complete_with(instructions, input, MODEL, Effort::Low, false, false)
             .await
     }
 
@@ -661,10 +672,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Harness<R, W> {
         input: &str,
         model: &str,
         effort: Effort,
+        fast: bool,
         form: bool,
     ) -> Result<GeneratedText> {
         if !form {
-            let thread_id = self.start_thread(instructions, model).await?;
+            let thread_id = self.start_thread(instructions, model, fast).await?;
             let params = json!({
                 "threadId": thread_id,
                 "effort": effort.name(),
@@ -679,7 +691,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Harness<R, W> {
                 .await;
         }
         let instructions = format!("{instructions}\n\n{RESULT_NOTE}");
-        let thread_id = self.start_thread(&instructions, model).await?;
+        let thread_id = self.start_thread(&instructions, model, fast).await?;
         let params = json!({
             "threadId": thread_id,
             "effort": effort.name(),
@@ -760,7 +772,9 @@ fn text_models(models: &Value) -> Vec<ModelInfo> {
                     .as_str()
                     .unwrap_or(if id == MODEL { MODEL_NAME } else { id })
                     .into(),
-                fast: false,
+                fast: m["serviceTiers"]
+                    .as_array()
+                    .is_some_and(|tiers| tiers.iter().any(|tier| tier["id"] == FAST_TIER)),
                 efforts,
             })
         })
@@ -855,6 +869,34 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "uses the installed Codex CLI's ChatGPT subscription"]
+    async fn cleans_up_in_fast_with_the_installed_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = command(&program().unwrap(), &Home::at(dir.path())).unwrap();
+        // Use the CLI's own pre-existing sign-in for this manual smoke test.
+        cmd.env_remove("CODEX_HOME");
+        let mut harness = Harness::start(cmd).await.unwrap();
+        let models = harness.probe().await.unwrap().models;
+        assert!(models.iter().any(|model| model.id == MODEL && model.fast));
+        let asked = harness.complete_with(
+            "Reply with the word OK.",
+            "OK",
+            MODEL,
+            Effort::Low,
+            true,
+            false,
+        );
+        let reply = timeout(Duration::from_secs(60), asked)
+            .await
+            .unwrap()
+            .unwrap();
+        let Reply::Text(text) = reply.reply else {
+            panic!("a cleanup is text");
+        };
+        assert!(text.starts_with("OK"));
+    }
+
+    #[tokio::test]
     async fn new_profile_cannot_use_an_existing_codex_login() {
         let dir = tempfile::tempdir().unwrap();
         let status = account(&Home::at(dir.path()), None).await.unwrap();
@@ -890,6 +932,27 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].efforts, vec![Effort::Low, Effort::Ultra]);
         assert!(!supports_audio(&list));
+    }
+
+    #[test]
+    fn a_model_offers_fast_when_codex_lists_the_fast_tier_for_it() {
+        let list = json!({"data":[
+            {"model":"quick","serviceTiers":[{"id":"priority","name":"Fast","description":"2x speed"}]},
+            {"model":"flexible","serviceTiers":[{"id":"flex","name":"Flex","description":"Slower"}]},
+            {"model":"plain"}
+        ]});
+        let fast: Vec<_> = text_models(&list)
+            .into_iter()
+            .map(|model| (model.id, model.fast))
+            .collect();
+        assert_eq!(
+            fast,
+            [
+                ("quick".to_string(), true),
+                ("flexible".to_string(), false),
+                ("plain".to_string(), false)
+            ]
+        );
     }
 
     #[test]
@@ -956,6 +1019,8 @@ mod tests {
             assert_eq!(start["params"]["sandbox"], "read-only");
             assert_eq!(start["params"]["model"], MODEL);
             assert_eq!(start["params"]["baseInstructions"], "Clean into <cleaned> tags.");
+            // Normal speed unless Fast is asked for.
+            assert!(start["params"].get("serviceTier").is_none());
             let thread_res = json!({
                 "id": start["id"],
                 "result": {"thread": {"id": "th_1"}, "model": MODEL, "modelProvider": "openai"}
@@ -1162,6 +1227,7 @@ mod tests {
                 format!("Write.\n\n{RESULT_NOTE}")
             );
             assert!(start["params"].get("dynamicTools").is_none());
+            assert_eq!(start["params"]["serviceTier"], "priority");
             let thread_res = json!({"id": start["id"], "result": {"thread": {"id": "th_1"}, "model": MODEL, "modelProvider": "openai"}});
             writer.write_all(format!("{thread_res}\n").as_bytes()).await.unwrap();
             let turn: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
@@ -1181,7 +1247,7 @@ mod tests {
         })
         .await;
         let out = harness
-            .complete_with("Write.", "Say hi", MODEL, Effort::Low, true)
+            .complete_with("Write.", "Say hi", MODEL, Effort::Low, true, true)
             .await;
         server.await.unwrap();
         out

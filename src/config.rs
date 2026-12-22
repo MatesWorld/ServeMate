@@ -224,9 +224,6 @@ pub struct Config {
     /// `dictation_languages`.
     #[serde(default)]
     pub auto_detect_language: bool,
-    /// Older releases kept one Fast preference for all Claude Code models.
-    #[serde(default, skip_serializing)]
-    claude_fast: bool,
     /// How hard each plan's model thinks before it answers.
     #[serde(default)]
     pub claude_effort: Effort,
@@ -340,7 +337,6 @@ impl Config {
                 chosen_places: Vec::new(),
                 dictation_languages: default_dictation_languages(),
                 auto_detect_language: false,
-                claude_fast: false,
                 claude_effort: Effort::default(),
                 chatgpt_effort: Effort::default(),
                 antigravity_effort: Effort::default(),
@@ -365,13 +361,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn open(home: Home) -> Result<Self> {
-        let mut config = Config::load_or_create(&home)?;
-        if std::mem::take(&mut config.claude_fast) {
-            let model = config.claude_model.as_deref().unwrap_or("opus");
-            config
-                .cloud
-                .set_fast(crate::text::claude_code::ID, model, true);
-        }
+        let config = Config::load_or_create(&home)?;
         Ok(Self {
             home,
             config: std::sync::RwLock::new(config),

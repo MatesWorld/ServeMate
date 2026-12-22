@@ -13,19 +13,20 @@
 //! The process runs with no tools, no project settings and no saved session:
 //! it can only read the instructions and the input, and write a reply.
 //!
-//! Which models Claude Code offers is a list (`claude_models.json`): the one
-//! built in, or a newer one in the signed model catalogue
-//! (`crate::models::claude_models`). So a new Claude model needs no new
-//! ServeMate. A new list never moves a request without a model off the
-//! built-in default while the list still has it. What the signed-in account
-//! may use of a model (one its plan does not include, Fast) is learned from
-//! what Claude Code says while it answers.
+//! Which models are offered is what Claude Code itself lists for the
+//! signed-in account, asked without sending a prompt: each by its exact name,
+//! such as Opus 5.5, with whether it offers Fast. A request names the exact
+//! model, so Claude Code never picks another one. The model list
+//! (`manifest.rs`) says which of them are worth offering beside the ones
+//! Claude Code puts first, and stands in until Claude Code has answered. What
+//! the account may use of a model (one its plan does not include, Fast) is
+//! learned from what Claude Code says while it answers.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -35,20 +36,19 @@ use tokio::sync::Mutex;
 
 use super::code_sign_in::{self, Ended, Waiting};
 use super::install::{file_stamp, FileStamp};
+use super::manifest::{self, Listed, ListedModel};
 use super::result::{self, Form};
 use super::{
     Action, GeneratedText, ModelInfo, Problem, ProviderKind, ProviderStatus, Reply, TextError,
     TextRequest,
 };
-use crate::config::{Effort, Settings};
+use crate::config::{Config, Effort, Settings};
 
 pub const ID: &str = "claude_code";
 const NAME: &str = "Claude Code";
 /// Where a person gets Claude Code.
 const INSTALL_PAGE: &str = "https://claude.com/product/claude-code";
 
-/// The models Claude Code offers, as built into this server.
-const BUILT_IN_MODELS: &str = include_str!("claude_models.json");
 /// What the signed-in account may use, as Claude Code last said.
 const PLAN_FILE: &str = "claude-plan.json";
 /// A plan changes rarely: what it includes is asked again after a week.
@@ -56,71 +56,178 @@ const PLAN_LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600);
 /// A question about the plan that got no answer is asked again after this.
 const PLAN_RETRY: Duration = Duration::from_secs(3600);
 
-/// The models Claude Code offers, by Claude Code's own names for the newest
-/// model of each size.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct ModelList {
-    /// The day the list was written, as `2026-12-04`: an older list never
-    /// replaces a newer one.
-    updated: String,
-    /// The model a request without one runs. It thinks at the configured
-    /// effort, Low unless chosen, so even the largest answers quickly.
-    default: String,
-    models: Vec<ListedModel>,
-}
+/// How long Claude Code's own model list is kept before it is asked again.
+const REPORT_LIFETIME: Duration = Duration::from_secs(3600);
+/// A list Claude Code did not give is asked for again after this.
+const REPORT_RETRY: Duration = Duration::from_secs(60);
+/// How long Claude Code may take to say which models it offers.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Asks a Claude Code that was sent no prompt what it offers the account.
+const REPORT_REQUEST: &str =
+    r#"{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}"#;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct ListedModel {
+/// A model as Claude Code itself lists it for the signed-in account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reported {
+    /// The exact model, as `claude-opus-5-5`.
     id: String,
+    /// Claude Code's short name for it, as `opus`, on the row that has one.
+    alias: Option<String>,
+    /// Claude Code's own name for it.
     name: String,
-    /// Whether Claude offers Fast for it.
-    #[serde(default)]
+    /// Whether Claude Code offers Fast for it.
     fast: bool,
-    /// Whether only some plans include it. It is offered once Claude Code
-    /// answered with it without billing the account's usage credits.
-    #[serde(default)]
-    plan_check: bool,
+    /// Whether Claude Code lists it among its older models.
+    older: bool,
 }
 
-impl ModelList {
-    /// A list a server can use: it has models, and its default is one of them.
-    fn usable(self) -> Option<Self> {
-        let usable = self.models.iter().any(|model| model.id == self.default)
-            && self.models.iter().all(|model| !model.id.trim().is_empty());
-        usable.then_some(self)
-    }
+/// What Claude Code last said it offers, and whom and which program it was
+/// asked for.
+#[derive(Debug, Clone)]
+struct Report {
+    at: Instant,
+    /// How long it stands: less when Claude Code did not answer.
+    lifetime: Duration,
+    account: Option<String>,
+    binary: Option<FileStamp>,
+    models: Vec<Reported>,
+}
 
-    fn built_in() -> &'static Self {
-        static BUILT_IN: OnceLock<ModelList> = OnceLock::new();
-        BUILT_IN.get_or_init(|| {
-            serde_json::from_str::<Self>(BUILT_IN_MODELS)
-                .ok()
-                .and_then(Self::usable)
-                .expect("the built-in Claude model list is valid")
+/// A model id without the context window Claude Code may append, as `[1m]`.
+fn exact(id: &str) -> &str {
+    id.split('[').next().unwrap_or(id).trim()
+}
+
+/// The models in Claude Code's answer to [`REPORT_REQUEST`].
+fn reported_models(answer: &serde_json::Value) -> Vec<Reported> {
+    let rows = answer["response"]["response"]["models"].as_array();
+    rows.into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let value = exact(row["value"].as_str()?);
+            // `default` points at Claude Code's own default, not at a model.
+            if value.is_empty() || value == "default" {
+                return None;
+            }
+            let id = row["resolvedModel"]
+                .as_str()
+                .map(exact)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(value);
+            Some(Reported {
+                id: id.to_string(),
+                alias: (value != id).then(|| value.to_string()),
+                name: row["displayName"].as_str().unwrap_or_default().to_string(),
+                fast: row["supportsFastMode"] == true,
+                older: row["overflow"] == true,
+            })
         })
-    }
+        .collect()
+}
 
-    /// The list in the signed catalogue while it is newer than the built-in
-    /// one, else the built-in one. A newer list keeps the built-in default
-    /// while it still has it: a new recommendation moves nobody.
-    fn current(signed: Option<serde_json::Value>) -> Self {
-        let built_in = Self::built_in();
-        let Some(mut signed) = signed
-            .and_then(|json| serde_json::from_value::<Self>(json).ok())
-            .and_then(Self::usable)
-            .filter(|signed| signed.updated > built_in.updated)
-        else {
-            return built_in.clone();
-        };
-        if signed.model(&built_in.default).is_some() {
-            signed.default.clone_from(&built_in.default);
+/// `claude-opus-5-5-20260101` as `Opus 5.5`: the name of a model the list
+/// does not know yet. Nothing for an id of another shape.
+fn name_of(id: &str) -> Option<String> {
+    let mut parts = id.strip_prefix("claude-")?.split('-');
+    let family = parts.next()?;
+    let mut letters = family.chars();
+    let first = letters.next().filter(char::is_ascii_alphabetic)?;
+    let version: Vec<&str> = parts
+        .take_while(|part| {
+            (1..=2).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit())
+        })
+        .collect();
+    (!version.is_empty()).then(|| {
+        format!(
+            "{}{} {}",
+            first.to_ascii_uppercase(),
+            letters.as_str(),
+            version.join(".")
+        )
+    })
+}
+
+/// The models to offer, each as exactly what would run. Until Claude Code
+/// has said what it offers, the list's. Then the list's models Claude Code
+/// has, in the list's order, and any model Claude Code puts first that the
+/// list does not know yet: a new one. Fast is as Claude Code says.
+fn offered(list: &Listed, reported: &[Reported]) -> Vec<ListedModel> {
+    let known = |row: &Reported| list.model(&row.id).map(|model| &model.id);
+    // An older Claude Code names no model that offers Fast; the list does.
+    let says_fast = reported.iter().any(|row| row.fast);
+    let mut offered: Vec<ListedModel> = list
+        .models
+        .iter()
+        .filter_map(|model| {
+            let mut rows = reported
+                .iter()
+                .filter(|row| known(row) == Some(&model.id))
+                .peekable();
+            rows.peek()?;
+            Some(ListedModel {
+                fast: if says_fast {
+                    rows.any(|row| row.fast)
+                } else {
+                    model.fast
+                },
+                ..model.clone()
+            })
+        })
+        .collect();
+    for row in reported {
+        if row.older || known(row).is_some() || offered.iter().any(|model| model.id == row.id) {
+            continue;
         }
-        signed
+        offered.push(unlisted(row));
     }
+    if offered.is_empty() {
+        return list.models.clone();
+    }
+    offered
+}
 
-    fn model(&self, id: &str) -> Option<&ListedModel> {
-        self.models.iter().find(|model| model.id == id)
+/// A model Claude Code has that the list does not know.
+fn unlisted(row: &Reported) -> ListedModel {
+    let name = name_of(&row.id)
+        .or_else(|| Some(row.name.clone()).filter(|name| !name.trim().is_empty()))
+        .unwrap_or_else(|| row.id.clone());
+    ListedModel {
+        id: row.id.clone(),
+        name,
+        aliases: Vec::new(),
+        efforts: Vec::new(),
+        fast: row.fast,
+        plan_check: false,
     }
+}
+
+/// The exact model `name` stands for. The list's reading of a short name such
+/// as `opus` stands while Claude Code has that model, so a new model moves
+/// nobody until a newer list says so. Then Claude Code's own reading, else
+/// `name` itself.
+fn resolve(list: &Listed, reported: &[Reported], name: &str) -> String {
+    let name = exact(name);
+    let listed = list.model(name).map(|model| model.id.as_str());
+    let has = |id: &str| reported.is_empty() || reported.iter().any(|row| row.id == id);
+    let said = reported
+        .iter()
+        .find(|row| row.alias.as_deref() == Some(name))
+        .map(|row| row.id.as_str());
+    listed
+        .filter(|id| has(id))
+        .or(said)
+        .or(listed)
+        .unwrap_or(name)
+        .to_string()
+}
+
+/// The model saved for Claude Code: the one cleanup names, else its own.
+fn saved_model(config: &Config) -> Option<&str> {
+    let cleanup = config.cleanup.as_ref();
+    cleanup
+        .filter(|choice| choice.provider == ID)
+        .and_then(|choice| choice.model.as_deref())
+        .or(config.claude_model.as_deref())
 }
 
 /// What the signed-in account may use, learned from Claude Code's answers.
@@ -200,6 +307,10 @@ pub struct ClaudeCode {
     warm_turn: AtomicU64,
     auth: Mutex<Option<(Instant, Auth)>>,
     plan: RwLock<Plan>,
+    /// What Claude Code last said it offers.
+    report: RwLock<Option<Report>>,
+    /// One asking at a time.
+    report_asking: Mutex<()>,
     /// When the plan was last asked about, for which account and which
     /// models: one asking at a time, and none again soon after one that got
     /// no answer. A model new to the list is asked about at once.
@@ -349,6 +460,8 @@ impl ClaudeCode {
             warm_turn: AtomicU64::new(0),
             auth: Mutex::new(None),
             plan: RwLock::new(plan),
+            report: RwLock::new(None),
+            report_asking: Mutex::new(()),
             plan_asked: Mutex::new(None),
             learned: AtomicBool::new(false),
             sign_in: Mutex::new(None),
@@ -357,9 +470,118 @@ impl ClaudeCode {
         }
     }
 
-    /// The models Claude Code offers, from the newest trusted list.
-    fn models(&self) -> ModelList {
-        ModelList::current(crate::models::claude_models())
+    /// The newest trusted list of Claude Code's models.
+    fn list(&self) -> Listed {
+        manifest::provider(ID)
+    }
+
+    /// What Claude Code last said it offers; nothing until it has.
+    fn reported(&self) -> Vec<Reported> {
+        let report = self.report.read().unwrap_or_else(|p| p.into_inner());
+        report
+            .as_ref()
+            .map_or_else(Vec::new, |report| report.models.clone())
+    }
+
+    /// The models to offer now, each as exactly what would run.
+    fn models(&self) -> Vec<ListedModel> {
+        offered(&self.list(), &self.reported())
+    }
+
+    /// The models to offer, and each of `used` that Claude Code now lists
+    /// among its older ones: a model in use stays in view and keeps its Fast.
+    fn models_and(&self, used: &[&str]) -> Vec<ListedModel> {
+        let mut models = self.models();
+        let reported = self.reported();
+        for id in used {
+            if !models.iter().any(|model| model.id == *id) {
+                models.extend(reported.iter().find(|row| row.id == *id).map(unlisted));
+            }
+        }
+        models
+    }
+
+    /// The names a speed choice is kept under: the model as chosen, which is
+    /// a short name or the default's until an exact model is picked, and the
+    /// exact model it stands for. Normal speed then outlasts a short name
+    /// moving to a newer model, and does not follow a switch to another model.
+    fn speed_names(&self, chosen: Option<&str>) -> [String; 2] {
+        let list = self.list();
+        let name = exact(chosen.unwrap_or(list.default_name()));
+        [name.to_string(), resolve(&list, &self.reported(), name)]
+    }
+
+    /// Whether Fast is chosen for the model `chosen`, else the default.
+    fn fast_chosen(&self, config: &Config, chosen: Option<&str>) -> bool {
+        let names = self.speed_names(chosen);
+        names.iter().all(|name| config.cloud.fast_for(ID, name))
+    }
+
+    /// Keeps a speed for the model `config` has Claude Code use.
+    pub fn choose_speed(&self, config: &mut Config, fast: bool) {
+        for name in self.speed_names(saved_model(config)) {
+            config.cloud.set_fast(ID, &name, fast);
+        }
+    }
+
+    /// The exact model a request runs: the one `chosen`, else the default.
+    pub fn exact_model(&self, chosen: Option<&str>) -> String {
+        let list = self.list();
+        resolve(
+            &list,
+            &self.reported(),
+            chosen.unwrap_or(list.default_name()),
+        )
+    }
+
+    /// Asks Claude Code which models it offers `account`, when that is not
+    /// known, is old, or was said by another Claude Code. No prompt is sent,
+    /// so it spends nothing of the account's.
+    async fn refresh_report(&self, account: &Option<String>) {
+        let Some(program) = self.resolved_program() else {
+            return;
+        };
+        let binary = file_stamp(&program);
+        let fresh = |report: &Option<Report>| {
+            report.as_ref().is_some_and(|report| {
+                report.at.elapsed() < report.lifetime
+                    && &report.account == account
+                    && report.binary == binary
+            })
+        };
+        let _asking = self.report_asking.lock().await;
+        if fresh(&self.report.read().unwrap_or_else(|p| p.into_inner())) {
+            return;
+        }
+        // A test never runs the real program for this.
+        if cfg!(test) {
+            return;
+        }
+        let folder = self.settings.home().file("claude-code");
+        let asked = tokio::time::timeout(REPORT_TIMEOUT, list_models(&program, &folder)).await;
+        let models = asked.ok().flatten().unwrap_or_default();
+        let answered = !models.is_empty();
+        if !answered {
+            log::warn!("Claude Code did not say which models it offers");
+        }
+        let mut report = self.report.write().unwrap_or_else(|p| p.into_inner());
+        // An answer that did not come keeps what the same account last got,
+        // and is asked for again soon.
+        let models = match report.take() {
+            Some(last) if !answered && &last.account == account => last.models,
+            _ => models,
+        };
+        *report = Some(Report {
+            at: Instant::now(),
+            lifetime: if answered {
+                REPORT_LIFETIME
+            } else {
+                REPORT_RETRY
+            },
+            account: account.clone(),
+            binary,
+            models,
+        });
     }
 
     fn plan(&self) -> Plan {
@@ -388,15 +610,8 @@ impl ClaudeCode {
         self.learned.swap(false, Ordering::Relaxed)
     }
 
-    pub fn default_name(&self) -> String {
-        self.models().default
-    }
-
     fn default_model(&self) -> String {
-        self.settings
-            .get()
-            .claude_model
-            .unwrap_or_else(|| self.models().default)
+        self.exact_model(self.settings.get().claude_model.as_deref())
     }
 
     /// Asks Claude Code for one short answer from each model that only some
@@ -408,7 +623,6 @@ impl ClaudeCode {
         let fresh = same_account && now().saturating_sub(plan.checked) < PLAN_LIFETIME.as_secs();
         let mut ask: Vec<String> = self
             .models()
-            .models
             .into_iter()
             .filter(|model| model.plan_check)
             .filter(|model| !fresh || !plan.includes.contains_key(&model.id))
@@ -416,7 +630,7 @@ impl ClaudeCode {
             .collect();
         // Fast needs the same answer, from any model.
         if ask.is_empty() && (!fresh || plan.credits.is_none()) {
-            ask.push(self.models().default);
+            ask.push(self.exact_model(None));
         }
         if ask.is_empty() {
             return;
@@ -511,11 +725,14 @@ impl ClaudeCode {
     pub async fn status(self: &Arc<Self>) -> ProviderStatus {
         let auth = self.auth().await;
         if let Auth::SignedIn { account } = &auth {
+            self.refresh_report(account).await;
             self.refresh_plan(account).await;
         }
-        let list = self.models();
         let plan = self.plan();
         let settings = self.settings.get();
+        let chosen = self.default_model();
+        let used = self.exact_model(saved_model(&settings));
+        let models = self.models_and(&[&chosen, &used]);
         let (problem, action, account) = match auth {
             Auth::NotInstalled => (Some(Problem::NotInstalled), Action::Install, None),
             Auth::SignedOut => (Some(Problem::NotSignedIn), Action::SignIn, None),
@@ -533,22 +750,19 @@ impl ClaudeCode {
             // Known once the installed version is (see `TextProviders::statuses`).
             result: false,
             account,
-            models: list
-                .models
-                .iter()
+            models: models
+                .into_iter()
                 .filter(|model| !model.plan_check || plan.includes.get(&model.id) == Some(&true))
                 .map(|model| ModelInfo {
                     efforts: Vec::new(),
-                    id: model.id.clone(),
-                    name: model.name.clone(),
+                    id: model.id,
+                    name: model.name,
                     fast: model.fast,
                 })
                 .collect(),
             dictation_model: None,
-            fast: settings
-                .cloud
-                .fast_for(ID, settings.claude_model.as_ref().unwrap_or(&list.default)),
-            default_model: Some(settings.claude_model.unwrap_or(list.default)),
+            fast: self.fast_chosen(&settings, saved_model(&settings)),
+            default_model: Some(chosen),
             fast_allowed: plan.fast(),
             fast_refused: plan.fast_refused,
             effort: Some(settings.claude_effort),
@@ -605,6 +819,11 @@ impl ClaudeCode {
     /// asks the program again: the user may just have installed it or signed in.
     pub async fn check_again(&self) {
         *self.auth.lock().await = None;
+        // Its models are asked for again; the last answer stands until then.
+        let mut report = self.report.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(report) = report.as_mut() {
+            report.lifetime = Duration::ZERO;
+        }
     }
 
     /// Clears the cached account plan details learned from past answers.
@@ -614,6 +833,7 @@ impl ClaudeCode {
             *plan = Plan::default();
         }
         *self.plan_asked.lock().await = None;
+        *self.report.write().unwrap_or_else(|p| p.into_inner()) = None;
         self.learned.store(false, Ordering::Relaxed);
         if let Err(error) = self.settings.home().remove(PLAN_FILE) {
             log::warn!("Claude's plan could not be removed: {error:#}");
@@ -762,14 +982,17 @@ impl ClaudeCode {
     }
 
     fn purpose(&self, model: Option<String>, instructions: String) -> Purpose {
-        let model = model.unwrap_or_else(|| self.default_model());
         let settings = self.settings.get();
+        let chosen = model.as_deref().or(settings.claude_model.as_deref());
+        // The exact model, so Claude Code never picks another one.
+        let model = self.exact_model(chosen);
+        let offers_fast = |one: &ListedModel| one.id == model && one.fast;
         Purpose {
             effort: settings.claude_effort,
             // Fast only where Claude offers it and the account can use it.
-            fast: settings.cloud.fast_for(ID, &model)
+            fast: self.fast_chosen(&settings, chosen)
                 && self.plan().fast()
-                && self.models().model(&model).is_some_and(|model| model.fast),
+                && self.models_and(&[&model]).iter().any(offers_fast),
             model,
             instructions,
             result: false,
@@ -1108,6 +1331,50 @@ pub(crate) fn program() -> Option<PathBuf> {
     super::install::find_in_dirs(&super::install::search_dirs(extra), names)
 }
 
+/// Asks a Claude Code started for nothing else which models it offers the
+/// signed-in account. It is sent no prompt, so no model answers.
+async fn list_models(program: &std::path::Path, folder: &std::path::Path) -> Option<Vec<Reported>> {
+    std::fs::create_dir_all(folder).ok()?;
+    let arguments = [
+        "-p",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--no-session-persistence",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ];
+    // Claude Code may ask Claude here: only then does it also name the
+    // models it lists as older, which the account can still choose.
+    let mut child = command(program, &arguments)
+        .current_dir(folder)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    stdin
+        .write_all(format!("{REPORT_REQUEST}\n").as_bytes())
+        .await
+        .ok()?;
+    stdin.flush().await.ok()?;
+    let mut lines = BufReader::new(child.stdout.take()?).lines();
+    while let Some(line) = lines.next_line().await.ok()? {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if event["type"] == "control_response" {
+            return Some(reported_models(&event));
+        }
+    }
+    None
+}
+
 /// Sends `input` as the model's one message and reads the reply, with what
 /// Claude Code said of the account on the way. With `form`, the reply is the
 /// `result` form.
@@ -1321,9 +1588,10 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = Arc::new(Settings::open(crate::config::Home::at(dir.path())).unwrap());
         let claude = Arc::new(ClaudeCode::new(Arc::clone(&settings)));
+        const FABLE: &str = "claude-fable-5-2";
         let offered = |claude: &ClaudeCode| {
-            let (list, plan) = (claude.models(), claude.plan());
-            list.models
+            let (models, plan) = (claude.models(), claude.plan());
+            models
                 .iter()
                 .filter(|m| !m.plan_check || plan.includes.get(&m.id) == Some(&true))
                 .map(|m| (m.id.clone(), m.fast && plan.fast()))
@@ -1331,13 +1599,13 @@ pub(crate) mod tests {
         };
         assert!(offered(&claude)
             .iter()
-            .all(|(id, fast)| id != "fable" && !fast));
+            .all(|(id, fast)| id != FABLE && !fast));
 
         claude.change_plan(|plan| {
-            plan.includes.insert("fable".into(), true);
+            plan.includes.insert(FABLE.into(), true);
         });
         let fast = Purpose {
-            model: "opus".into(),
+            model: "claude-opus-5-5".into(),
             instructions: String::new(),
             fast: true,
             effort: Effort::Low,
@@ -1349,8 +1617,8 @@ pub(crate) mod tests {
             fast: Some(true),
         };
         claude.learn(&fast, &allowed);
-        assert!(offered(&claude).contains(&("fable".into(), true)));
-        assert!(offered(&claude).contains(&("haiku".into(), false)));
+        assert!(offered(&claude).contains(&(FABLE.into(), true)));
+        assert!(offered(&claude).contains(&("claude-haiku-5-5".into(), false)));
         assert!(claude.learned());
 
         // Claude refused Fast, and billed Fable to the usage credits.
@@ -1365,60 +1633,245 @@ pub(crate) mod tests {
             fast: None,
         };
         let fable = Purpose {
-            model: "fable".into(),
+            model: FABLE.into(),
             fast: false,
             ..fast
         };
         claude.learn(&fable, &billed);
         assert!(offered(&claude)
             .iter()
-            .all(|(id, fast)| id != "fable" && !fast));
+            .all(|(id, fast)| id != FABLE && !fast));
         // It is kept for the next start.
         assert_eq!(ClaudeCode::new(settings).plan(), claude.plan());
     }
 
-    #[test]
-    fn an_older_or_broken_model_list_is_not_used() {
-        let built_in = ModelList::built_in();
-        let current = |json: serde_json::Value| ModelList::current(Some(json));
-        assert_eq!(ModelList::current(None), *built_in);
-        assert_eq!(current(serde_json::json!({})), *built_in);
-        // Its default must be one of its models.
-        assert_eq!(
-            current(serde_json::json!({
-                "updated": "2999-01-01", "default": "gone",
-                "models": [{ "id": "haiku", "name": "H" }],
-            })),
-            *built_in
-        );
-        let list = |updated: &str| {
-            serde_json::json!({
-                "updated": updated, "default": "new",
-                "models": [{ "id": "new", "name": "New" }],
-            })
-        };
-        assert_eq!(current(list("2000-01-01")), *built_in);
-        assert_eq!(current(list("2999-01-01")).default, "new");
+    /// Claude Code's answer, as 2.1.353 gave it once a newer Opus was out.
+    fn report() -> Vec<Reported> {
+        reported_models(&event(
+            r#"{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"models":[
+                {"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)"},
+                {"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus"},
+                {"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable","supportsFastMode":true},
+                {"value":"sonnet[1m]","resolvedModel":"claude-sonnet-5-5[1m]","displayName":"Sonnet"},
+                {"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku"},
+                {"value":"claude-opus-5-5","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","overflow":true,"supportsFastMode":true},
+                {"value":"claude-opus-4-8","resolvedModel":"claude-opus-4-8","displayName":"Opus 4.8","overflow":true,"supportsFastMode":true}
+            ]}}}"#,
+        ))
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the installed Claude Code's sign-in"]
+    async fn the_installed_claude_code_says_which_models_it_offers() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = program().unwrap();
+        let asked = list_models(&claude, dir.path());
+        let reported = tokio::time::timeout(REPORT_TIMEOUT, asked)
+            .await
+            .unwrap()
+            .unwrap();
+        for row in &reported {
+            println!("{row:?}");
+        }
+        let opus = reported
+            .iter()
+            .find(|row| row.alias.as_deref() == Some("opus"))
+            .unwrap();
+        assert!(opus.id.starts_with("claude-opus-"));
+        let list = manifest::provider(ID);
+        for model in offered(&list, &reported) {
+            println!("offered: {} ({}) fast={}", model.name, model.id, model.fast);
+        }
     }
 
     #[test]
-    fn a_newer_list_adds_models_and_keeps_the_default() {
-        let built_in = ModelList::built_in();
-        let mut models = built_in.models.clone();
-        models.push(ListedModel {
-            id: "claude-next".into(),
-            name: "Claude Next".into(),
-            fast: false,
-            plan_check: false,
+    fn claude_codes_own_list_names_each_exact_model() {
+        let reported = report();
+        // `default` is a pointer, not a model.
+        assert_eq!(reported.len(), 6);
+        assert_eq!(
+            reported[0],
+            Reported {
+                id: "claude-opus-5-6".into(),
+                alias: Some("opus".into()),
+                name: "Opus".into(),
+                fast: false,
+                older: false,
+            }
+        );
+        // The context window is no part of the model.
+        assert_eq!(reported[2].id, "claude-sonnet-5-5");
+        assert_eq!(reported[2].alias.as_deref(), Some("sonnet"));
+        assert!(reported[4].older && reported[4].fast && reported[4].alias.is_none());
+        assert!(reported_models(&event(r#"{"type":"control_response"}"#)).is_empty());
+    }
+
+    #[test]
+    fn a_new_model_is_offered_at_once_beside_the_ones_the_list_names() {
+        let list = manifest::provider(ID);
+        // Until Claude Code has answered, the list's models.
+        assert_eq!(offered(&list, &[]), list.models);
+
+        let offered = offered(&list, &report());
+        let ids: Vec<_> = offered.iter().map(|model| model.id.as_str()).collect();
+        // The list's order, then the new model. An older model the list
+        // does not name stays out.
+        assert_eq!(
+            ids,
+            [
+                "claude-haiku-5-5",
+                "claude-sonnet-5-5",
+                "claude-opus-5-5",
+                "claude-fable-5-2",
+                "claude-opus-5-6"
+            ]
+        );
+        let model = |id: &str| offered.iter().find(|model| model.id == id).unwrap();
+        // The new model is named by what it is, and offers no Fast.
+        assert_eq!(model("claude-opus-5-6").name, "Opus 5.6");
+        assert!(!model("claude-opus-5-6").fast);
+        assert!(model("claude-opus-5-5").fast && model("claude-fable-5-2").fast);
+        assert!(model("claude-fable-5-2").plan_check);
+    }
+
+    #[test]
+    fn fast_is_as_claude_code_says_once_it_says_so() {
+        let list = manifest::provider(ID);
+        let row = |id: &str, fast| Reported {
+            id: id.into(),
+            alias: None,
+            name: String::new(),
+            fast,
+            older: false,
+        };
+        // Claude Code stopped offering Fast for Opus 5.5.
+        let reported = [row("claude-opus-5-5", false), row("claude-fable-5-2", true)];
+        let fast: Vec<_> = offered(&list, &reported)
+            .into_iter()
+            .map(|model| (model.id, model.fast))
+            .collect();
+        assert_eq!(
+            fast,
+            [
+                ("claude-opus-5-5".to_string(), false),
+                ("claude-fable-5-2".to_string(), true)
+            ]
+        );
+        // An older Claude Code names no Fast at all: the list says.
+        let silent = [row("claude-opus-5-5", false)];
+        assert!(offered(&list, &silent)[0].fast);
+    }
+
+    #[test]
+    fn a_short_name_moves_nobody_while_claude_code_has_the_model() {
+        let list = manifest::provider(ID);
+        // Before Claude Code has answered, as the list reads it.
+        assert_eq!(resolve(&list, &[], "opus"), "claude-opus-5-5");
+        // Claude Code moved `opus` on, and still has the model the list names.
+        let mut reported = report();
+        assert_eq!(resolve(&list, &reported, "opus"), "claude-opus-5-5");
+        // Once it is gone, the short name is read as Claude Code reads it.
+        reported.retain(|row| row.id != "claude-opus-5-5");
+        assert_eq!(resolve(&list, &reported, "opus"), "claude-opus-5-6");
+        assert_eq!(resolve(&list, &reported, "sonnet[1m]"), "claude-sonnet-5-5");
+        // A chosen model stays the one chosen.
+        assert_eq!(
+            resolve(&list, &reported, "claude-opus-5-5"),
+            "claude-opus-5-5"
+        );
+        assert_eq!(resolve(&list, &reported, "claude-next"), "claude-next");
+    }
+
+    /// A Claude Code that has said what it offers and can use Fast.
+    fn claude_with(dir: &std::path::Path, models: Vec<Reported>) -> (Arc<Settings>, ClaudeCode) {
+        let settings = Arc::new(Settings::open(crate::config::Home::at(dir)).unwrap());
+        let claude = ClaudeCode::new(Arc::clone(&settings));
+        claude.change_plan(|plan| plan.credits = Some(true));
+        *claude.report.write().unwrap() = Some(Report {
+            at: Instant::now(),
+            lifetime: REPORT_LIFETIME,
+            account: None,
+            binary: None,
+            models,
         });
-        let newer = serde_json::json!({
-            "updated": "2999-01-01",
-            "default": "claude-next",
-            "models": models,
-        });
-        let current = ModelList::current(Some(newer));
-        assert!(current.model("claude-next").is_some());
-        assert_eq!(current.default, built_in.default);
+        (settings, claude)
+    }
+
+    #[test]
+    fn normal_speed_outlasts_a_short_name_that_moves_and_stays_with_its_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, claude) = claude_with(dir.path(), report());
+        let purpose = |model: Option<&str>| claude.purpose(model.map(str::to_owned), "Chat".into());
+        assert_eq!(purpose(None).model, "claude-opus-5-5");
+        assert!(purpose(None).fast);
+        settings
+            .update(|config| claude.choose_speed(config, false))
+            .unwrap();
+        assert!(!purpose(None).fast);
+        // The same model, picked by its exact name.
+        assert!(!purpose(Some("claude-opus-5-5")).fast);
+        // Another model has its own speed.
+        assert!(purpose(Some("claude-fable-5-2")).fast);
+        // Claude Code drops the model: the default moves on, and stays normal.
+        claude
+            .report
+            .write()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .models
+            .retain(|row| row.id != "claude-opus-5-5");
+        assert_eq!(purpose(None).model, "claude-opus-5-6");
+        assert!(!purpose(None).fast);
+    }
+
+    #[test]
+    fn speed_is_kept_for_the_model_cleanup_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, claude) = claude_with(dir.path(), report());
+        settings
+            .update(|config| {
+                config.cleanup = Some(crate::config::CleanupChoice {
+                    provider: ID.into(),
+                    model: Some("claude-fable-5-2".into()),
+                });
+                claude.choose_speed(config, false);
+            })
+            .unwrap();
+        let config = settings.get();
+        assert!(!claude.fast_chosen(&config, saved_model(&config)));
+        assert!(
+            !claude
+                .purpose(Some("claude-fable-5-2".into()), "Chat".into())
+                .fast
+        );
+        // The provider's own model was not the one in use.
+        assert!(claude.purpose(None, "Chat".into()).fast);
+    }
+
+    #[test]
+    fn an_older_model_in_use_keeps_the_fast_claude_code_offers_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_settings, claude) = claude_with(dir.path(), report());
+        assert!(!claude
+            .models()
+            .iter()
+            .any(|one| one.id == "claude-opus-4-8"));
+        let purpose = claude.purpose(Some("claude-opus-4-8".into()), "Chat".into());
+        assert_eq!(purpose.model, "claude-opus-4-8");
+        assert!(purpose.fast);
+    }
+
+    #[test]
+    fn an_unlisted_model_is_named_by_its_id() {
+        assert_eq!(name_of("claude-opus-5-6").as_deref(), Some("Opus 5.6"));
+        assert_eq!(
+            name_of("claude-haiku-4-5-20251001").as_deref(),
+            Some("Haiku 4.5")
+        );
+        assert_eq!(name_of("claude-fable-6").as_deref(), Some("Fable 6"));
+        assert_eq!(name_of("claude-next"), None);
+        assert_eq!(name_of("gpt-6"), None);
     }
 
     pub(crate) fn write_fake_cli(
@@ -1808,7 +2261,7 @@ pub(crate) mod tests {
         settings
             .update(|config| {
                 config.claude_model = Some("sonnet".into());
-                config.cloud.set_fast(ID, "sonnet", true);
+                config.cloud.set_fast(ID, "sonnet", false);
                 config.claude_effort = Effort::High;
             })
             .unwrap();
@@ -1872,7 +2325,7 @@ pub(crate) mod tests {
         // User settings stay untouched.
         let config = settings.get();
         assert_eq!(config.claude_model.as_deref(), Some("sonnet"));
-        assert!(config.cloud.fast_for(ID, "sonnet"));
+        assert!(!config.cloud.fast_for(ID, "sonnet"));
         assert_eq!(config.claude_effort, Effort::High);
 
         // Next status asks the CLI again and sees it signed out.
