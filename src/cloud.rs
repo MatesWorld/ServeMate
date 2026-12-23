@@ -648,7 +648,9 @@ pub struct Audio {
     smart: bool,
 }
 
-pub async fn transcribe(settings: &Settings, id: &str, audio: Audio) -> Result<String> {
+/// The transcript, and for Gemini the tokens it counted: Gemini prices
+/// speech by them. OpenAI prices a recording by its length.
+pub async fn transcribe(settings: &Settings, id: &str, audio: Audio) -> Result<GeneratedText> {
     use base64::Engine;
     use reqwest::multipart::{Form, Part};
     let wav = crate::recording::wav_base64(&audio.audio)?;
@@ -679,7 +681,8 @@ pub async fn transcribe(settings: &Settings, id: &str, audio: Audio) -> Result<S
                     ),
             )
             .await?;
-            v["text"].as_str().map(String::from).ok_or_else(failed)
+            let text = v["text"].as_str().ok_or_else(failed)?;
+            Ok(text.to_string().into())
         }
         GEMINI => {
             let mode = if audio.smart { "smart" } else { "verbatim" };
@@ -699,7 +702,10 @@ pub async fn transcribe(settings: &Settings, id: &str, audio: Audio) -> Result<S
                 .as_array()
                 .and_then(|a| a.iter().rev().find(|step| step["type"] == "model_output"))
                 .ok_or_else(failed)?;
-            parts(&steps["content"], None)
+            Ok(GeneratedText::text(
+                parts(&steps["content"], None)?,
+                TokenUsage::gemini_speech(&v),
+            ))
         }
         _ => Err(failed()),
     }

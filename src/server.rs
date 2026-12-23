@@ -20,7 +20,7 @@ use crate::network;
 use crate::problem::{Problem, ServerError};
 use crate::speech::{Speech, SpeechRequest};
 use crate::styling::{CategoryStyles, Seen, ShownPlace};
-use crate::text::instructions::{Instructions, OWN};
+use crate::text::instructions::{self, Instructions};
 use crate::text::{antigravity, chatgpt, claude_code, codex, install, local};
 use crate::text::{Action, ProviderKind, ProviderStatus, TextProviders, TextRequest};
 use crate::tls::Tls;
@@ -609,7 +609,8 @@ impl Server {
             pairing_digits: self.devices.pairing_digits(),
             on_network: self.on_network(),
             instructions: config.instructions,
-            own_instructions: &OWN,
+            own_instructions: instructions::own(),
+            chat_instructions: crate::text::chat_instructions::current(),
             // Don't open a UDP route probe during local-only dictation.
             addresses: if !cfg!(windows) || self.shares() {
                 network::addresses()
@@ -741,7 +742,10 @@ pub struct Status {
     /// which the server puts into each cleanup it is asked for.
     instructions: Instructions,
     /// The app's own, for a client to show (see `text/chat_instructions.rs`).
-    own_instructions: &'static Instructions<&'static str>,
+    own_instructions: Instructions<String>,
+    /// The same words as an app keeps them, with their day: an app takes
+    /// them when they are newer than the ones it was built with.
+    chat_instructions: crate::text::chat_instructions::ChatInstructions,
     /// The addresses another device may reach this computer at, the
     /// likeliest first: a computer can be on several networks (Wi-Fi, a
     /// cable, Tailscale). A device keeps them, to find the server again.

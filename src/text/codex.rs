@@ -408,7 +408,7 @@ mod tests {
             }
             let request = TextRequest {
                 model: Some(MODEL.into()),
-                instructions: format!("{}\n\n{}", crate::text::chat_instructions::BASE, crate::text::chat_instructions::CASUAL),
+                instructions: { let words = crate::text::chat_instructions::built_in(); format!("{}\n\n{}", words.base, words.casual) },
                 input: "<dictation>\ncan you uh send me the notes from monday when you get a chance\n</dictation>".into(),
                 result: false,
             };

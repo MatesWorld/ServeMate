@@ -41,6 +41,14 @@ pub struct TokenUsage {
     input_tokens: u64,
     cached_input_tokens: u64,
     output_tokens: u64,
+    /// A recording as its provider counted it, where the provider prices
+    /// speech by tokens. Not part of `input_tokens`.
+    #[serde(skip_serializing_if = "is_zero")]
+    audio_input_tokens: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 impl TokenUsage {
@@ -49,6 +57,7 @@ impl TokenUsage {
             input_tokens: input,
             cached_input_tokens: cached.unwrap_or_default().min(input),
             output_tokens: output,
+            audio_input_tokens: 0,
         })
     }
 
@@ -93,6 +102,56 @@ impl TokenUsage {
                 .checked_add(u["thoughtsTokenCount"].as_u64().unwrap_or_default())?,
         )
     }
+
+    /// A recording Gemini transcribed, from the `usage` of an Interactions
+    /// reply. `None` unless Gemini said how many tokens the audio was.
+    pub fn gemini_speech(response: &Value) -> Option<Self> {
+        let u = &response["usage"];
+        let audio = audio_tokens(&u["input_tokens_by_modality"], "tokens")?;
+        Self::counts(
+            u["total_input_tokens"].as_u64()?.saturating_sub(audio),
+            u["total_cached_tokens"].as_u64(),
+            u["total_output_tokens"]
+                .as_u64()?
+                .checked_add(u["total_thought_tokens"].as_u64().unwrap_or_default())?,
+        )
+        .map(|usage| Self {
+            audio_input_tokens: audio,
+            ..usage
+        })
+    }
+
+    /// The same from the `usageMetadata` of a Live API message.
+    pub fn gemini_live(u: &Value) -> Option<Self> {
+        let audio = audio_tokens(&u["promptTokensDetails"], "tokenCount")?;
+        Self::counts(
+            u["promptTokenCount"].as_u64()?.saturating_sub(audio),
+            u["cachedContentTokenCount"].as_u64(),
+            u["responseTokenCount"]
+                .as_u64()
+                .unwrap_or_default()
+                .checked_add(u["thoughtsTokenCount"].as_u64().unwrap_or_default())?,
+        )
+        .map(|usage| Self {
+            audio_input_tokens: audio,
+            ..usage
+        })
+    }
+}
+
+/// The audio tokens in a list of counts by modality, when it has any.
+fn audio_tokens(by_modality: &Value, count: &str) -> Option<u64> {
+    let audio: u64 = by_modality
+        .as_array()?
+        .iter()
+        .filter(|part| {
+            part["modality"]
+                .as_str()
+                .is_some_and(|modality| modality.eq_ignore_ascii_case("audio"))
+        })
+        .filter_map(|part| part[count].as_u64())
+        .sum();
+    (audio > 0).then_some(audio)
 }
 
 #[cfg(test)]
@@ -122,6 +181,33 @@ mod tests {
             expected
         );
         assert_eq!(TokenUsage::openai(&json!({})), None);
+        // A recording's tokens are counted apart from the text around it.
+        let heard = TokenUsage {
+            audio_input_tokens: 1500,
+            ..TokenUsage::counts(20, None, 7).unwrap()
+        };
+        assert_eq!(
+            TokenUsage::gemini_speech(&json!({"usage":{"total_input_tokens":1520,
+                "input_tokens_by_modality":[{"modality":"audio","tokens":1500},{"modality":"text","tokens":20}],
+                "total_output_tokens":5,"total_thought_tokens":2}})).as_ref(),
+            Some(&heard)
+        );
+        assert_eq!(
+            TokenUsage::gemini_live(&json!({"promptTokenCount":1520,"responseTokenCount":7,
+                "promptTokensDetails":[{"modality":"AUDIO","tokenCount":1500},{"modality":"TEXT","tokenCount":20}]})).as_ref(),
+            Some(&heard)
+        );
+        assert_eq!(
+            serde_json::to_value(&heard).unwrap(),
+            json!({"input_tokens":20,"cached_input_tokens":0,"output_tokens":7,"audio_input_tokens":1500})
+        );
+        // Without the audio's own count the recording cannot be priced.
+        assert_eq!(
+            TokenUsage::gemini_speech(
+                &json!({"usage":{"total_input_tokens":1520,"total_output_tokens":5}})
+            ),
+            None
+        );
         assert_eq!(
             serde_json::to_value(GeneratedText::from("hello".to_string())).unwrap(),
             json!({"text":"hello"})
