@@ -281,6 +281,7 @@ pub struct Catalogue {
     models: Vec<Arc<ModelFile>>,
     pub plan: PlanCard,
     model_manifest: Option<serde_json::Value>,
+    chat_instructions: Option<serde_json::Value>,
     /// Whether this is an app-managed server's (see [`set_app_managed`]).
     #[serde(skip)]
     app_managed: bool,
@@ -411,6 +412,12 @@ pub fn model_manifest() -> Option<serde_json::Value> {
     catalogue().model_manifest.clone()
 }
 
+/// The cleanup instructions of the catalogue in use, when it brings any
+/// (see `text/chat_instructions.rs`).
+pub fn chat_instructions() -> Option<serde_json::Value> {
+    catalogue().chat_instructions.clone()
+}
+
 /// The catalogue in use: the one built into the server (`catalogue.json`),
 /// until a newer one replaces it (see `catalogue_updates.rs`). A replaced
 /// catalogue is kept for as long as the server runs, as the models a
@@ -481,6 +488,7 @@ fn with_online_models(online: &str) -> anyhow::Result<Catalogue> {
     }
     merged["version"] = published["version"].clone();
     merged["model_manifest"] = published["model_manifest"].clone();
+    merged["chat_instructions"] = published["chat_instructions"].clone();
     Catalogue::read_for(&merged.to_string(), true)
 }
 
@@ -1080,9 +1088,14 @@ mod tests {
         online["speech_default"]["model"] = "cohere_transcribe_3".into();
         online["version"] = 1000.into();
         online["model_manifest"] = serde_json::json!({"updated": "2027-05-01"});
+        online["chat_instructions"] = serde_json::json!({"updated": "2027-05-02"});
 
         let merged = with_online_models(&online.to_string()).unwrap();
         assert!(merged.app_managed && merged.version == 1000);
+        assert_eq!(
+            merged.chat_instructions.as_ref().unwrap()["updated"],
+            "2027-05-02"
+        );
         assert_eq!(
             merged.model_manifest.as_ref().unwrap()["updated"],
             "2027-05-01"

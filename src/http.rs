@@ -812,8 +812,7 @@ async fn api_dictate(
         Caller::Device(_) if server.may_transcribe_with(&caller, &id) => {}
         Caller::Device(_) => return Err(not_the_owner()),
     }
-    let text = cloud::transcribe(&server.settings, &id, audio).await?;
-    Ok(Json(text.into()))
+    Ok(Json(cloud::transcribe(&server.settings, &id, audio).await?))
 }
 
 async fn live_api(

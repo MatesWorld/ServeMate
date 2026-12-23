@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::chat_instructions as own;
+use super::chat_instructions::{self as words, ChatInstructions};
 
 /// One text for every style, and one for each style, least formal first. As
 /// the owner's words, a `None` is a part left as the app wrote it. Words
@@ -27,26 +27,35 @@ pub struct Instructions<Text = Option<String>> {
     pub formal: Text,
 }
 
-/// The app's own words.
-pub const OWN: Instructions<&str> = Instructions {
-    base: own::BASE,
-    semi_casual: own::VERY_CASUAL,
-    semi_formal: own::CASUAL,
-    formal: own::FORMAL,
-};
+impl From<ChatInstructions> for Instructions<String> {
+    fn from(words: ChatInstructions) -> Self {
+        Self {
+            base: words.base,
+            semi_casual: words.very_casual,
+            semi_formal: words.casual,
+            formal: words.formal,
+        }
+    }
+}
+
+/// The app's own words in use: what a client shows as the default.
+pub fn own() -> Instructions<String> {
+    words::current().into()
+}
 
 impl Instructions {
     /// As saved: a text that is empty or the app's own is not the owner's.
     pub fn kept(self) -> Self {
+        let own = own();
         let kept = |text: Option<String>, own: &str| {
             text.map(|text| text.trim().to_string())
                 .filter(|text| !text.is_empty() && text != own)
         };
         Self {
-            base: kept(self.base, OWN.base),
-            semi_casual: kept(self.semi_casual, OWN.semi_casual),
-            semi_formal: kept(self.semi_formal, OWN.semi_formal),
-            formal: kept(self.formal, OWN.formal),
+            base: kept(self.base, &own.base),
+            semi_casual: kept(self.semi_casual, &own.semi_casual),
+            semi_formal: kept(self.semi_formal, &own.semi_formal),
+            formal: kept(self.formal, &own.formal),
         }
     }
 
@@ -55,20 +64,31 @@ impl Instructions {
         if *self == Self::default() {
             return instructions;
         }
-        let Some((original, after_base)) = [OWN.base, PREVIOUS_BASE]
+        self.apply_knowing(&words::current(), instructions)
+    }
+
+    /// [`Self::apply`] while `current` are the words in use. An app sends
+    /// those, the ones it was built with, or an older release's: all are
+    /// recognized, so the owner's words still take their place.
+    fn apply_knowing(&self, current: &ChatInstructions, instructions: String) -> String {
+        let built = words::built_in();
+        let Some((original, after_base)) = [current.base.as_str(), &built.base, PREVIOUS_BASE]
             .into_iter()
             .find_map(|base| instructions.strip_prefix(base).map(|rest| (base, rest)))
         else {
             return instructions;
         };
         let styles = [
-            (OWN.semi_casual, &self.semi_casual),
-            (OWN.semi_formal, &self.semi_formal),
-            (OWN.formal, &self.formal),
+            (current.very_casual.as_str(), &self.semi_casual),
+            (&current.casual, &self.semi_formal),
+            (&current.formal, &self.formal),
+            (&built.very_casual, &self.semi_casual),
+            (&built.casual, &self.semi_formal),
+            (&built.formal, &self.formal),
             (PREVIOUS_VERY_CASUAL, &self.semi_casual),
             (PREVIOUS_FORMAL, &self.formal),
         ];
-        let styled = after_base.strip_prefix(own::BREAK).and_then(|after| {
+        let styled = after_base.strip_prefix(words::BREAK).and_then(|after| {
             styles.into_iter().find_map(|(own, theirs)| {
                 let rest = after.strip_prefix(own)?;
                 Some((theirs.as_deref().unwrap_or(own), rest))
@@ -76,7 +96,7 @@ impl Instructions {
         });
         let base = self.base.as_deref().unwrap_or(original);
         match styled {
-            Some((style, rest)) => format!("{base}{}{style}{rest}", own::BREAK),
+            Some((style, rest)) => format!("{base}{}{style}{rest}", words::BREAK),
             None => format!("{base}{after_base}"),
         }
     }
@@ -164,6 +184,11 @@ So, um, kal ka plan is, like, done, but we still needs to book the the room.
 mod tests {
     use super::*;
 
+    /// The words this build is made with, as an app sends them.
+    fn built() -> Instructions<String> {
+        words::built_in().clone().into()
+    }
+
     #[test]
     fn the_owners_words_take_the_place_of_the_apps() {
         let theirs = Instructions {
@@ -178,11 +203,11 @@ mod tests {
 {style}
 
 Format: an email.",
-                OWN.base
+                built().base
             )
         };
         assert_eq!(
-            theirs.apply(sent(OWN.formal)),
+            theirs.apply(sent(&built().formal)),
             "Fix this dictation.
 
 Write like a lawyer.
@@ -191,21 +216,21 @@ Format: an email."
         );
         // A style they left alone keeps the app's words.
         assert_eq!(
-            theirs.apply(sent(OWN.semi_casual)),
+            theirs.apply(sent(&built().semi_casual)),
             format!(
                 "Fix this dictation.
 
 {}
 
 Format: an email.",
-                OWN.semi_casual
+                built().semi_casual
             )
         );
         // Another program's instructions are not the server's to change.
         assert_eq!(theirs.apply("Translate this.".into()), "Translate this.");
         assert_eq!(
-            Instructions::default().apply(sent(OWN.formal)),
-            sent(OWN.formal)
+            Instructions::default().apply(sent(&built().formal)),
+            sent(&built().formal)
         );
     }
 
@@ -229,10 +254,36 @@ Format: an email.",
         assert_eq!(custom.apply(unrelated.into()), unrelated);
     }
 
+    // Apps and the server take newer words from the signed catalogue at
+    // their own pace, so an app may send either set.
+    #[test]
+    fn the_catalogues_words_and_the_built_in_ones_are_both_recognized() {
+        let newer = words::newer_words();
+        let theirs = Instructions {
+            base: Some("Mine.".into()),
+            formal: Some("My formal.".into()),
+            ..Instructions::default()
+        };
+        let built = built();
+        for (base, formal, casual) in [
+            (&newer.base, &newer.formal, &newer.casual),
+            (&built.base, &built.formal, &built.semi_formal),
+        ] {
+            assert_eq!(
+                theirs.apply_knowing(&newer, format!("{base}\n\n{formal}\n\nNames.")),
+                "Mine.\n\nMy formal.\n\nNames."
+            );
+            assert_eq!(
+                theirs.apply_knowing(&newer, format!("{base}\n\n{casual}\n\nNames.")),
+                format!("Mine.\n\n{casual}\n\nNames.")
+            );
+        }
+    }
+
     #[test]
     fn only_words_that_differ_from_the_apps_are_kept() {
         let kept = Instructions {
-            base: Some(format!("  {}  ", OWN.base)),
+            base: Some(format!("  {}  ", built().base)),
             semi_casual: Some("  ".into()),
             formal: Some(" Be stiff. ".into()),
             ..Instructions::default()

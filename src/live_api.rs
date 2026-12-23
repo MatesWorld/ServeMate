@@ -97,6 +97,9 @@ impl Resampler {
 struct Transcript {
     text: String,
     partial: String,
+    /// The latest token counts Gemini sent for this recording, which it
+    /// prices by. OpenAI prices a recording by its length.
+    usage: Option<crate::text::TokenUsage>,
 }
 impl Transcript {
     fn update(
@@ -125,6 +128,9 @@ impl Transcript {
                 _ => return Ok(None),
             }
         } else {
+            if let Some(usage) = crate::text::TokenUsage::gemini_live(&v["usageMetadata"]) {
+                self.usage = Some(usage);
+            }
             let content = &v["serverContent"];
             let done =
                 ended && (content["turnComplete"] == true || content["generationComplete"] == true);
@@ -227,7 +233,10 @@ async fn stream(
                 }
                 if let Some(done) = transcript.update(&v, openai, options.smart, ended)? {
                     let text = format!("{}{}", transcript.text, if done { "" } else { &transcript.partial });
-                    let result = json!({"text":text,"done":done});
+                    let mut result = json!({"text":text,"done":done});
+                    if let Some(usage) = transcript.usage.as_ref().filter(|_| done) {
+                        result["usage"] = serde_json::to_value(usage).map_err(failed)?;
+                    }
                     local.send(Local::Text(result.to_string().into())).await.map_err(failed)?;
                     if done {
                         return Ok(());
@@ -255,6 +264,17 @@ mod tests {
             t.update(&clear, false, smart, false).unwrap();
             assert_eq!(t.text, if smart { "" } else { "one two" });
         }
+    }
+    #[test]
+    fn gemini_token_counts_are_kept_for_the_final_message() {
+        let mut t = Transcript::default();
+        let counts = json!({"usageMetadata":{"promptTokenCount":320,"responseTokenCount":4,
+            "promptTokensDetails":[{"modality":"AUDIO","tokenCount":300}]}});
+        assert_eq!(t.update(&counts, false, true, true).unwrap(), None);
+        assert_eq!(
+            serde_json::to_value(&t.usage).unwrap(),
+            json!({"input_tokens":20,"cached_input_tokens":0,"output_tokens":4,"audio_input_tokens":300})
+        );
     }
     #[test]
     fn live_final_replaces_preview() {

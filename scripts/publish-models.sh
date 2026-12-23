@@ -46,6 +46,7 @@ def read(path):
     return json.loads(pathlib.Path(path).read_bytes())
 new = read("src/catalogue.json")
 new["model_manifest"] = read("src/text/model_manifest.json")
+new["chat_instructions"] = read("src/text/chat_instructions.json")
 live = read(sys.argv[2]) if pathlib.Path(sys.argv[2]).exists() else {}
 # Servers from before model_manifest read "claude_models". It stays as published.
 if "claude_models" in live:
@@ -76,6 +77,11 @@ for key, provider in (old_listed or {}).get("providers", {}).items():
     for model in provider["models"]:
         if model["id"] not in kept:
             sys.exit(f"Keep {model['id']} in model_manifest.json for the people using it.")
+# Servers and apps take the cleanup instructions only when their date is newer.
+words = new["chat_instructions"]
+old_words = live.get("chat_instructions")
+if old_words and words != old_words and words["updated"] <= old_words["updated"]:
+    sys.exit("Advance the date in chat_instructions.json.")
 pathlib.Path(sys.argv[1]).write_bytes(json.dumps(new, indent=2, ensure_ascii=False).encode())
 print(new["version"])
 PY
