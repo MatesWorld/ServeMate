@@ -1,5 +1,5 @@
 ServeMate Community Licence
-Version 3.0
+Version 3.1
 Copyright (c) 2026 Anshuman Mander
 
 Scope
@@ -19,38 +19,24 @@ Please report security issues privately to support@gettalkmate.com first.
 
 Personal and work use
 
-You may install, run, copy, privately modify and self-host ServeMate
-for the uses below. Keep all copyright, attribution and licence notices
-in your copies. The same rules apply to modified copies.
+Individuals and organisations of any size may use ServeMate free of
+charge for personal and professional purposes, including paid client
+work. No registration, activation or public credit is required. You
+may use the software as much as you like, with any number of users
+and devices. Permission for personal use is perpetual.
 
-Personal use is always free, regardless of who employs you or owns the
-device. This permission is perpetual, with no registration, usage limits
-or public credit required. Personal use includes learning and hobbies.
-Professional work and work for an organisation are work use, even on
-a personal device.
-
-Freelancers and organisations with fewer than 100 people may use
-ServeMate for work free of charge. An organisation with 100 or more
-people must have a paid written agreement with Anshuman Mander before
-starting or continuing work use. Count everyone in the whole organisation
-across all teams and locations, even if only one person uses ServeMate.
-This applies to businesses, charities, schools, hospitals and government
-bodies alike. We rely on the honour system. No activation is required.
-
-For client work, count the people in your own organisation. The client's
-size counts only if the client provides ServeMate or directs your use of it.
-For example, a solo freelancer who independently chooses to use their
-own copy to write a paid report for a 500-person client may do so for
-free. If that client provides ServeMate or directs its use, the client
-needs a paid written agreement.
+You may install, run, copy and privately modify ServeMate for these
+purposes. Organisations may deploy copies internally for their staff.
+You may also self-host ServeMate for yourself or your organisation.
+Keep all copyright, attribution and licence notices in your copies.
+The same rules apply to modified copies.
 
 TalkMate
 
-Your TalkMate terms, including any written agreement, cover the copy
-of ServeMate supplied with TalkMate when used through TalkMate. No
-separate ServeMate fee applies to that use. Standalone use and use
-with other apps follow this licence's own rules, including the work
-use threshold above, even if you use the bundled copy.
+The TalkMate licence covers the bundled copy of ServeMate when used
+through TalkMate. The ServeMate Community Licence covers standalone
+use and use with other apps, even with the bundled copy. Both allow
+free personal and work use in organisations of any size.
 
 Independent clients
 
@@ -58,25 +44,26 @@ Anyone may write and distribute independent clients, including commercial
 clients, that communicate with a separately installed, lawfully used copy
 of ServeMate through its documented interfaces. You may use interface
 names, data formats and example requests needed for compatibility.
-Each installation still needs permission for its actual use. Selling a
-client gives no right to supply ServeMate or run it for customers.
+Selling a client gives no right to supply ServeMate or run it for
+customers.
 
 Product integration and redistribution
 
-You need separate written permission from Anshuman Mander in advance
-to incorporate protected ServeMate code or assets into another product,
-bundle, publish, redistribute, sublicense or resell original or modified
-copies, or offer ServeMate to others as a hosted service. This applies
-to free and paid products, including competing products. Giving credit
-does not grant permission.
+You need separate written permission from Anshuman Mander before
+you do any of the following with original or modified copies.
+
+- Incorporate protected ServeMate code or assets into another product.
+- Bundle, publish, sublicense or resell ServeMate.
+- Redistribute ServeMate beyond the internal deployment allowed above.
+- Offer ServeMate as a hosted service outside your organisation.
+
+This applies to free and paid products, including competing products.
+Giving credit does not grant permission.
 
 Written agreements
 
 A written agreement, including an existing one, takes precedence where
 it conflicts with this licence, only for the use and term it covers.
-An organisation agreement specifies the users, deployments, term and
-fee. It covers internal use only unless it expressly grants other rights.
-Discounts and fee waivers require written approval.
 
 Anshuman Mander may accept or decline requests for additional rights.
 An agreement for integration, distribution or hosting must specify the
