@@ -49,7 +49,7 @@ ServeMate is source-available. Anyone can inspect the code, test it and make pri
 - Freelancers and organisations with fewer than 100 people can use ServeMate for work free of charge.
 - At 100 people or more, the organisation needs a paid written agreement before work use. Count the whole organisation, even if only one person uses ServeMate.
 
-If you choose your own tools for client work, count the people in your own organisation. If the client supplies ServeMate or requires its use, the rule also applies to the client.
+For client work, count the people in your own organisation. The client’s size counts only if the client provides ServeMate or directs your use of it.
 
 We use the honour system. No activation is required. Existing written agreements take precedence for the uses they cover. [Contact us about an agreement](mailto:support@gettalkmate.com).
 
