@@ -35,7 +35,7 @@ To transcribe audio, [download a speech model](docs/reference.md#model-downloads
 
 ## Reporting issues
 
-The TalkMate team maintains ServeMate. We welcome bug reports and do not accept outside code or documentation changes.
+The TalkMate team maintains ServeMate. We welcome bug reports and suggestions. We do not accept outside code or documentation changes.
 
 [Report a bug](https://github.com/MatesWorld/ServeMate/issues/new) with your operating system, ServeMate version, steps to reproduce and the expected and actual results. Leave out keys, pairing codes, account details, recordings and transcripts. Check screenshots and logs for private information.
 
@@ -43,10 +43,18 @@ The TalkMate team maintains ServeMate. We welcome bug reports and do not accept 
 
 ## Licence
 
-ServeMate is source-available. The [ServeMate Community Licence](LICENSE) applies to official downloads and builds from source. Anyone can inspect the code. Individuals can run, self-host and privately modify ServeMate for personal use free of charge.
+ServeMate is source-available. Anyone can inspect the code, test it and make private changes. The [ServeMate Community Licence](LICENSE) covers official downloads and copies you build yourself, including self-hosted installations.
 
-Work and organisational use require a paid licence in advance, including internal use by businesses, hospitals and non-profits. If you use the copy included with TalkMate only through TalkMate, your existing TalkMate terms cover that use, including permitted work use.
+- Personal use is always free, regardless of where you work.
+- Freelancers and organisations with fewer than 100 people can use ServeMate for work free of charge.
+- At 100 people or more, the organisation needs a paid written agreement before work use. Count the whole organisation, even if only one person uses ServeMate.
 
-Independent apps, including paid apps, can connect to a separately installed copy through the documented API. Users still need permission for their own use. Bundling, hosting for others, redistribution and incorporating ServeMate code into another product require a separate written agreement. Contact [TalkMate support](mailto:support@gettalkmate.com) for licensing enquiries.
+If you choose your own tools for client work, count the people in your own organisation. If the client supplies ServeMate or requires its use, the rule also applies to the client.
+
+We use the honour system. No activation is required. Existing written agreements take precedence for the uses they cover. [Contact us about an agreement](mailto:support@gettalkmate.com).
+
+Your TalkMate terms cover the bundled copy of ServeMate when you use it through TalkMate. Standalone use and use with other apps follow the ServeMate rules above, even if you use the bundled copy.
+
+Independent apps, including paid apps, can connect to a separately installed copy through the documented API. Users still need permission for their own use. Bundling, hosting for others, resale, redistribution and incorporating ServeMate code or assets into another product require separate written permission.
 
 See the notices for the [settings page](web/NOTICES.md), [speech engine](native/transcribe-cpp-sys/THIRD-PARTY-LICENSES.md) and [test recordings](resources/device-test/ATTRIBUTION.txt). Each model download is subject to its provider’s terms.
