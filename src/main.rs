@@ -101,8 +101,7 @@ enum SignInProvider {
     Antigravity,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
     let home = Home::locate(cli.home)?;
@@ -111,14 +110,12 @@ async fn main() -> Result<()> {
         stop_with_parent: false,
         app_managed: false,
     });
-    if let Command::Stop = command {
-        return lifetime::stop_running(&home).await;
-    }
     // A server takes its folder's lock before it reads its settings: a first
     // run creates them, and a second server must never write its own. A new
     // Server Key is written only under the lock too: a running server would
     // keep the old one, and nothing could stop it any more.
-    let lock = match command {
+    // Keep it until the runtime has stopped its tasks and released the models.
+    let _lock = match command {
         Command::Serve { .. } | Command::Key { new: true } => {
             let Some(lock) = lifetime::lock(&home)? else {
                 if let Command::Key { .. } = command {
@@ -133,6 +130,14 @@ async fn main() -> Result<()> {
         }
         _ => None,
     };
+    run(home, command)
+}
+
+#[tokio::main]
+async fn run(home: Home, command: Command) -> Result<()> {
+    if let Command::Stop = command {
+        return lifetime::stop_running(&home).await;
+    }
     if let Command::Serve {
         app_managed: true, ..
     } = command
@@ -146,10 +151,7 @@ async fn main() -> Result<()> {
             port,
             stop_with_parent,
             app_managed: _,
-        } => {
-            let lock = lock.expect("taken above");
-            serve(settings, lock, port, stop_with_parent).await
-        }
+        } => serve(settings, port, stop_with_parent).await,
         Command::Stop => unreachable!("handled above"),
         Command::Status => status(settings).await,
         Command::Key { new } => {
@@ -209,13 +211,7 @@ async fn main() -> Result<()> {
 /// Runs the server. `for_parent` is a server started as a program's helper:
 /// it stops when that program ends (see `lifetime.rs`), and the program
 /// learns where it listens from [`PORT_LINE`].
-async fn serve(
-    settings: Arc<Settings>,
-    // Held until the process ends: one server per folder.
-    _lock: std::fs::File,
-    port: Option<u16>,
-    for_parent: bool,
-) -> Result<()> {
+async fn serve(settings: Arc<Settings>, port: Option<u16>, for_parent: bool) -> Result<()> {
     let config = settings.get();
     let home = settings.home().clone();
     let server = server::Server::new(settings);
@@ -231,7 +227,7 @@ async fn serve(
     server.set_port(port);
     lifetime::note_running(&home, port);
     if for_parent {
-        lifetime::stop_with_parent(home.clone());
+        lifetime::stop_with_parent(Arc::clone(&server.shutdown));
         // Nothing else goes to standard output, and never the Server Key:
         // whatever started the server may keep what it reads.
         use std::io::Write;
@@ -251,7 +247,7 @@ async fn serve(
         );
     }
     let served = network::serve(server, door).await;
-    let _ = home.remove("running.json");
+    lifetime::remove_note(&home);
     served
 }
 

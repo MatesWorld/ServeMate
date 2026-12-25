@@ -93,12 +93,14 @@ fn local_only() -> bool {
 pub async fn serve(server: Arc<Server>, door: Door) -> Result<()> {
     // Tapped for nothing: axum gives the peer to a tapped listener.
     let door = door.tap_io(|_| ());
+    let shutdown = Arc::clone(&server.shutdown);
     let app = crate::http::router(server).layer(axum::middleware::from_fn(peer_info));
     let serving = axum::serve(door, app.into_make_service_with_connect_info::<Peer>());
     // A status stream never ends, so stopping does not wait for connections.
     tokio::select! {
         result = serving => result.context("the server stopped"),
         _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = shutdown.notified() => Ok(()),
     }
 }
 

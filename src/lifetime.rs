@@ -9,10 +9,12 @@
 //! that program ends.
 
 use std::fs::File;
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 use crate::config::Home;
 
@@ -93,16 +95,14 @@ pub fn note_running(home: &Home, port: u16) {
     }
 }
 
-/// Ends the process, after taking back the note of where it runs.
-pub fn exit(home: &Home) -> ! {
+pub fn remove_note(home: &Home) {
     let _ = home.remove(RUNNING_FILE);
-    std::process::exit(0)
 }
 
 /// Watches the standard input of a server started as a program's helper:
 /// the program holds it open for as long as it runs, and the operating
 /// system closes it however the program ends. Then the server stops.
-pub fn stop_with_parent(home: Home) {
+pub fn stop_with_parent(shutdown: Arc<Notify>) {
     std::thread::spawn(move || {
         use std::io::Read;
         let mut ignored = [0u8; 64];
@@ -113,7 +113,7 @@ pub fn stop_with_parent(home: Home) {
                 _ => break,
             }
         }
-        exit(&home);
+        shutdown.notify_one();
     });
 }
 
