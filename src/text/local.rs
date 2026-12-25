@@ -14,7 +14,9 @@
 use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use llama_cpp_2::context::params::LlamaContextParams;
@@ -114,29 +116,42 @@ enum Job {
 
 pub struct LocalText {
     library: Arc<Library>,
-    jobs: Mutex<mpsc::Sender<Job>>,
+    worker: Option<(mpsc::Sender<Job>, JoinHandle<()>)>,
+    closing: Arc<AtomicBool>,
+}
+
+impl Drop for LocalText {
+    fn drop(&mut self) {
+        // Metal tears down its device at process exit. Close the queue and
+        // wait for the worker to free its session, model and backend first.
+        if let Some((jobs, thread)) = self.worker.take() {
+            // A disconnected channel still delivers queued model loads.
+            self.closing.store(true, Ordering::Relaxed);
+            drop(jobs);
+            let _ = thread.join();
+        }
+    }
 }
 
 impl LocalText {
     pub fn new(library: Arc<Library>) -> Self {
         let (jobs, queue) = mpsc::channel();
-        std::thread::Builder::new()
+        let closing = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&closing);
+        let thread = std::thread::Builder::new()
             .name("text-model".into())
-            .spawn(move || work(queue))
+            .spawn(move || work(queue, &stop))
             .expect("start the text model thread");
         Self {
             library,
-            jobs: Mutex::new(jobs),
+            worker: Some((jobs, thread)),
+            closing,
         }
     }
 
     fn send(&self, job: Job) {
-        // The worker lives as long as this value; a send cannot fail.
-        let _ = self
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .send(job);
+        let (jobs, _) = self.worker.as_ref().expect("worker lives until drop");
+        let _ = jobs.send(job);
     }
 
     pub async fn inspect(
@@ -302,7 +317,7 @@ fn failed(what: &str, error: &dyn std::fmt::Display) -> ServerError {
 }
 
 /// The worker: llama.cpp and the loaded model never leave this thread.
-fn work(queue: mpsc::Receiver<Job>) {
+fn work(queue: mpsc::Receiver<Job>, closing: &AtomicBool) {
     let mut backend: Option<LlamaBackend> = None;
     let mut waiting: Option<Job> = None;
     loop {
@@ -310,6 +325,9 @@ fn work(queue: mpsc::Receiver<Job>) {
             Ok(job) => job,
             Err(_) => return,
         };
+        if closing.load(Ordering::Relaxed) {
+            return;
+        }
         let (id, path) = match job {
             Job::Load { id, ref path, .. } | Job::Complete { id, ref path, .. } => {
                 (id, path.clone())
@@ -344,6 +362,7 @@ fn work(queue: mpsc::Receiver<Job>) {
             &model,
             job,
             &queue,
+            closing,
         );
         // Free this model before the next one takes its memory.
         drop(model);
@@ -449,6 +468,7 @@ fn serve(
     model: &LlamaModel,
     first: Job,
     queue: &mpsc::Receiver<Job>,
+    closing: &AtomicBool,
 ) -> Next {
     let mut session: Option<Session> = None;
     // When the session's memory is given back, if no request used it.
@@ -481,6 +501,9 @@ fn serve(
                 Err(_) => return Next::Closed,
             },
         };
+        if closing.load(Ordering::Relaxed) {
+            return Next::Closed;
+        }
         match job {
             Job::Inspect(path, instructions, reply) => {
                 let _ = reply.send(inspect(backend, &path, &instructions));
@@ -524,7 +547,7 @@ fn serve(
                 let started = Instant::now();
                 // The asker stops waiting when its dictation is cancelled.
                 let result = generate(backend, model, &mut session, &request, &|| {
-                    reply.is_closed()
+                    reply.is_closed() || closing.load(Ordering::Relaxed)
                 });
                 log::debug!(
                     "{id} replied in {:?} (success={})",
@@ -989,6 +1012,18 @@ fn first_stop(bytes: &[u8], stops: &[String]) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::config::Home;
+
+    #[test]
+    fn shutdown_skips_work_already_in_the_queue() {
+        let (jobs, queue) = mpsc::channel();
+        let (sent, ran) = mpsc::channel();
+        jobs.send(Job::Unload(None, Box::new(move || sent.send(()).unwrap())))
+            .unwrap();
+        drop(jobs);
+
+        work(queue, &AtomicBool::new(true));
+        assert_eq!(ran.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
 
     #[test]
     fn imported_templates_close_thinking_exactly_once() {

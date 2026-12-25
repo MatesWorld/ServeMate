@@ -43,6 +43,8 @@ fn refresh_after(providers: &[ProviderStatus]) -> Duration {
 }
 
 pub struct Server {
+    /// The parent and the stop command both wake the serving loop.
+    pub shutdown: Arc<tokio::sync::Notify>,
     pub settings: Arc<Settings>,
     pub library: Arc<Library>,
     pub text: TextProviders,
@@ -78,6 +80,7 @@ impl Server {
         let changes = Changes::default();
         let library = Arc::new(Library::watched(settings.home(), changes.clone()));
         Arc::new(Self {
+            shutdown: Arc::default(),
             text: TextProviders::new(Arc::clone(&settings), Arc::clone(&library), changes.clone()),
             speech: Arc::new(Speech::new(Arc::clone(&library))),
             devices: Devices::open(settings.home(), changes.clone()),

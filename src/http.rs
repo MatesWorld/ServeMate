@@ -1441,11 +1441,11 @@ async fn stop(
             "stopping the server takes its Server Key",
         ));
     }
-    let home = server.settings.home().clone();
+    let shutdown = Arc::clone(&server.shutdown);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(200)).await;
         log::info!("the server stops, as its computer asked");
-        crate::lifetime::exit(&home)
+        shutdown.notify_one();
     });
     Ok(StatusCode::ACCEPTED)
 }
@@ -1801,8 +1801,7 @@ mod tests {
         let server = server(dir.path());
         let (_, device_key) = add_device(&server, "Alex's iPhone").await;
         // The server's own computer, but no key, a device's key, or the key
-        // from elsewhere: refused. (Its key from here stops it, which a test
-        // cannot try and go on.)
+        // from elsewhere: refused.
         let key = server.settings.get().key;
         for (key, peer) in [
             (None, HERE),
@@ -1810,8 +1809,13 @@ mod tests {
             (Some(key.as_str()), ELSEWHERE),
         ] {
             let (status, _) = call(&server, "POST", "/v1/stop", key, peer, "").await;
-            assert!(status.is_client_error(), "{key:?} from {peer}: {status}");
+            assert!(status.is_client_error(), "stop from {peer}: {status}");
         }
+        let (status, _) = call(&server, "POST", "/v1/stop", Some(&key), HERE, "").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        tokio::time::timeout(Duration::from_secs(2), server.shutdown.notified())
+            .await
+            .expect("the owner can stop the server");
     }
 
     #[tokio::test]
