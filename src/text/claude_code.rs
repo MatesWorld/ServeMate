@@ -1589,17 +1589,18 @@ pub(crate) mod tests {
         let settings = Arc::new(Settings::open(crate::config::Home::at(dir.path())).unwrap());
         let claude = Arc::new(ClaudeCode::new(Arc::clone(&settings)));
         const FABLE: &str = "claude-fable-5-2";
-        let offered = |claude: &ClaudeCode| {
-            let (models, plan) = (claude.models(), claude.plan());
-            models
-                .iter()
-                .filter(|m| !m.plan_check || plan.includes.get(&m.id) == Some(&true))
-                .map(|m| (m.id.clone(), m.fast && plan.fast()))
-                .collect::<Vec<_>>()
-        };
-        assert!(offered(&claude)
-            .iter()
-            .all(|(id, fast)| id != FABLE && !fast));
+        let state = dir.path().join("signed-in");
+        std::fs::write(&state, "").unwrap();
+        claude.set_test_program(Some(write_fake_cli(
+            dir.path(),
+            &state,
+            &dir.path().join("logout"),
+        )));
+        let status = claude.status().await;
+        assert!(status.ready);
+        assert!(!status.models.iter().any(|m| m.id == FABLE));
+        assert!(!status.fast_allowed);
+        assert!(!status.fast_refused);
 
         claude.change_plan(|plan| {
             plan.includes.insert(FABLE.into(), true);
@@ -1617,8 +1618,14 @@ pub(crate) mod tests {
             fast: Some(true),
         };
         claude.learn(&fast, &allowed);
-        assert!(offered(&claude).contains(&(FABLE.into(), true)));
-        assert!(offered(&claude).contains(&("claude-haiku-5-5".into(), false)));
+        let status = claude.status().await;
+        assert!(status.fast_allowed);
+        assert!(!status.fast_refused);
+        assert!(status.models.iter().any(|m| m.id == FABLE && m.fast));
+        assert!(status
+            .models
+            .iter()
+            .any(|m| m.id == "claude-haiku-5-5" && !m.fast));
         assert!(claude.learned());
 
         // Claude refused Fast, and billed Fable to the usage credits.
@@ -1638,9 +1645,10 @@ pub(crate) mod tests {
             ..fast
         };
         claude.learn(&fable, &billed);
-        assert!(offered(&claude)
-            .iter()
-            .all(|(id, fast)| id != FABLE && !fast));
+        let status = claude.status().await;
+        assert!(!status.models.iter().any(|m| m.id == FABLE));
+        assert!(!status.fast_allowed);
+        assert!(status.fast_refused);
         // It is kept for the next start.
         assert_eq!(ClaudeCode::new(settings).plan(), claude.plan());
     }
@@ -2320,7 +2328,9 @@ pub(crate) mod tests {
             ended.wait_for(|done| *done == Some(false)),
         )
         .await;
-        assert!(stopped.is_ok());
+        stopped
+            .expect("sign-in did not stop in time")
+            .expect("sign-in ended without reporting that it stopped");
 
         // User settings stay untouched.
         let config = settings.get();

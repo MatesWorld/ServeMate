@@ -142,18 +142,24 @@ mod tests {
     /// A program that shows a page, reads one line, and succeeds when it
     /// is `good`.
     fn program() -> Command {
-        let script =
-            "echo starting; echo https://example.com/sign-in; read code; [ \"$code\" = good ]";
-        let mut command = Command::new("sh");
-        command.args(["-c", script]);
+        #[cfg(windows)]
+        let mut command = Command::new("cmd.exe");
+        #[cfg(windows)]
+        command.args(["/d", "/v:on", "/c"]).raw_arg(
+            r#"echo starting&echo https://example.com/sign-in&set /p code=&if "!code!"=="good" (exit /b 0) else (exit /b 1)"#,
+        );
+        #[cfg(not(windows))]
+        let mut command = Command::new("/bin/sh");
+        #[cfg(not(windows))]
+        command.args([
+            "-c",
+            "echo starting; echo https://example.com/sign-in; read code; [ \"$code\" = good ]",
+        ]);
         command
     }
 
     #[tokio::test]
     async fn the_code_finishes_the_sign_in() {
-        if which_sh().is_none() {
-            return;
-        }
         let is_page = |line: &str| line.starts_with("https://");
         let (page, waiting) = start(program(), "Test", is_page).await.unwrap();
         assert_eq!(page, "https://example.com/sign-in");
@@ -162,15 +168,8 @@ mod tests {
         assert_eq!(*ended.borrow(), Some(true));
 
         let (_, waiting) = start(program(), "Test", is_page).await.unwrap();
+        let ended = waiting.ended();
         assert!(waiting.finish("bad", "Test").await.is_err());
-    }
-
-    fn which_sh() -> Option<()> {
-        std::process::Command::new("sh")
-            .args(["-c", "true"])
-            .status()
-            .ok()
-            .filter(|status| status.success())
-            .map(|_| ())
+        assert_eq!(*ended.borrow(), Some(false));
     }
 }

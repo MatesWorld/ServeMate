@@ -168,6 +168,8 @@ pub struct ProviderStatus {
 
 /// The text providers of one server.
 pub struct TextProviders {
+    #[cfg(test)]
+    pub status_calls: std::sync::atomic::AtomicUsize,
     settings: Arc<Settings>,
     pub antigravity: Arc<antigravity::Antigravity>,
     pub chatgpt: Arc<chatgpt::ChatGpt>,
@@ -180,6 +182,8 @@ pub struct TextProviders {
 impl TextProviders {
     pub fn new(settings: Arc<Settings>, library: Arc<Library>, changes: Changes) -> Self {
         Self {
+            #[cfg(test)]
+            status_calls: Default::default(),
             settings: Arc::clone(&settings),
             antigravity: Arc::new(antigravity::Antigravity::new(Arc::clone(&settings))),
             chatgpt: Arc::new(chatgpt::ChatGpt::new(Arc::clone(&settings))),
@@ -191,6 +195,9 @@ impl TextProviders {
     }
 
     pub async fn statuses(&self) -> Vec<ProviderStatus> {
+        #[cfg(test)]
+        self.status_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (chatgpt, codex, claude_code, antigravity, ()) = tokio::join!(
             self.chatgpt.status(),
             self.codex.status(),

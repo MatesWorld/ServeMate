@@ -152,8 +152,7 @@ impl Speech {
         #[cfg(target_os = "macos")]
         if model.storage == crate::models::Storage::Folder {
             if let Ok(folder) = self.library.installed(&model) {
-                let silence = vec![0.0; SAMPLE_RATE];
-                let _ = crate::speech_mac::transcribe(&folder, &silence, false, &|| false);
+                crate::speech_mac::keep_warm(&folder);
             }
             return;
         }
@@ -339,7 +338,12 @@ mod tests {
         };
         let decoded = samples(&encode(&[0, i16::MAX, -i16::MAX])).unwrap();
         assert_eq!(decoded, [0.0, 1.0, -1.0]);
-        for bad in ["", "not base64!", &encode(&[1])[..2]] {
+        let incomplete = base64::engine::general_purpose::STANDARD.encode([1u8]);
+        assert_eq!(
+            samples(&incomplete).unwrap_err().message,
+            "audio must be 16-bit samples"
+        );
+        for bad in ["", "not base64!", &incomplete] {
             assert_eq!(
                 samples(bad).unwrap_err().problem,
                 Problem::BadRequest,
@@ -367,7 +371,22 @@ mod tests {
         // A text model is not a speech model.
         let error = speech.transcribe(&request("s1_mini"), &stop).unwrap_err();
         assert_eq!(error.problem, Problem::UnknownModel);
-        // Nothing is loaded, so nothing is kept warm.
-        speech.keep_warm("fluid_speech_pro");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keeping_a_cold_coreml_package_warm_never_calls_the_loading_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Arc::new(Library::new(&Home::at(dir.path())));
+        let model = library
+            .model("fluid_speech_pro", ModelKind::Speech)
+            .unwrap();
+        std::fs::create_dir_all(dir.path().join("models/fluid-speech-pro-coreml")).unwrap();
+        assert_eq!(model.storage, crate::models::Storage::Folder);
+        assert!(library.installed(&model).is_ok());
+        let speech = Speech::new(library);
+        let before = crate::speech_mac::TRANSCRIBE_CALLS.get();
+        speech.keep_warm(model.id);
+        assert_eq!(crate::speech_mac::TRANSCRIBE_CALLS.get(), before);
     }
 }

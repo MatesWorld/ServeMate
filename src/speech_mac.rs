@@ -10,6 +10,11 @@ use std::path::Path;
 use fluid_asr::{FluidAsr, FluidAsrError, Transcription};
 use transcribe_cpp::{TimestampKind, Token, Transcript};
 
+#[cfg(test)]
+thread_local! {
+    pub static TRANSCRIBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Transcribes `samples` with the CoreML model in `folder`, loading it first
 /// when another is loaded. Blocks, and takes one call at a time. `stopped`
 /// ends it early, with an error.
@@ -19,6 +24,8 @@ pub fn transcribe(
     token_times: bool,
     stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<Transcript, FluidAsrError> {
+    #[cfg(test)]
+    TRANSCRIBE_CALLS.set(TRANSCRIBE_CALLS.get() + 1);
     let unknown = || FluidAsrError::Failed(format!("{} is no CoreML model", folder.display()));
     let models = folder.parent().ok_or_else(unknown)?;
     let engine = FluidAsr::new(models);
@@ -35,6 +42,11 @@ pub fn transcribe(
 /// `fluid-speech-pro` in the folder `fluid-speech-pro-coreml`.
 fn shim_id(folder: &Path) -> Option<&str> {
     folder.file_name()?.to_str()?.strip_suffix("-coreml")
+}
+
+/// Leave the selected model and the models directory untouched.
+pub fn keep_warm(folder: &Path) {
+    FluidAsr.keep_warm(folder);
 }
 
 /// Lets go of the loaded Fluid Speech model, if there is one.

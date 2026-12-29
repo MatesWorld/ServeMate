@@ -144,10 +144,7 @@ impl Control {
         match (self, value) {
             (Self::Toggle { .. }, Value::Bool(_)) => true,
             (Self::Text { max_length, .. }, Value::String(text)) => {
-                text.chars().count() <= max_length.unwrap_or(DEFAULT_TEXT)
-                    && !text
-                        .chars()
-                        .any(|c| c.is_control() && c != '\n' && c != '\t')
+                valid_text_value(text, max_length.unwrap_or(DEFAULT_TEXT))
             }
             (Self::Select { options, .. }, Value::String(picked)) => {
                 options.iter().any(|choice| &choice.value == picked)
@@ -373,12 +370,19 @@ impl Apps {
     /// Whether an app's `model` control holds the model `id`: it is then in
     /// use, and an unused-model delete keeps it.
     pub fn uses_model(&self, id: &str) -> bool {
-        self.saved().iter().any(|app| {
+        self.with_model_usage(id, |used| used)
+    }
+
+    /// Keep app selections stable until the caller finishes removing a file.
+    pub fn with_model_usage<T>(&self, id: &str, then: impl FnOnce(bool) -> T) -> T {
+        let saved = self.saved();
+        let used = saved.iter().any(|app| {
             app.controls.iter().any(|control| {
                 matches!(control, Control::Model { key, .. }
                     if app.values.get(key).and_then(Value::as_str) == Some(id))
             })
-        })
+        });
+        then(used)
     }
 }
 
@@ -533,6 +537,13 @@ fn check_text(what: &str, text: &str, longest: usize, may_be_empty: bool) -> Res
     Ok(())
 }
 
+fn valid_text_value(text: &str, longest: usize) -> bool {
+    text.chars().count() <= longest
+        && !text
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+}
+
 fn check_declaration(id: &str, declaration: &Declaration) -> Result<(), Refused> {
     if !is_app_id(id) {
         return Err(invalid(
@@ -569,8 +580,10 @@ fn check_declaration(id: &str, declaration: &Declaration) -> Result<(), Refused>
                 if !(1..=MAX_TEXT).contains(&longest) {
                     return Err(invalid(format!("max_length is 1 to {MAX_TEXT}")));
                 }
-                if default.chars().count() > longest {
-                    return Err(invalid("a text's default is longer than its max_length"));
+                if !valid_text_value(default, longest) {
+                    return Err(invalid(
+                        "a text's default exceeds max_length or has a control character",
+                    ));
                 }
                 if let Some(placeholder) = placeholder {
                     check_text("placeholder", placeholder, MAX_PLACEHOLDER, true)?;
@@ -771,13 +784,13 @@ mod tests {
         let refused = apps.change(
             "notes",
             BTreeMap::from([
-                ("tone".into(), json!("warm")),
+                ("signature".into(), json!("New")),
                 ("summaries".into(), json!(1)),
             ]),
             &known,
         );
         assert!(refused.is_err());
-        assert_eq!(apps.get("notes").unwrap().values["tone"], json!("plain"));
+        assert_eq!(apps.get("notes").unwrap().values["signature"], json!(""));
 
         apps.change(
             "notes",
@@ -797,6 +810,28 @@ mod tests {
             apps.change("other", BTreeMap::new(), &known),
             Err(Refused::Unknown)
         );
+    }
+
+    #[test]
+    fn text_defaults_and_edits_accept_the_same_characters_and_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = apps(dir.path());
+        let text = |default: &str| {
+            declaration(json!({
+                "name": "Notes",
+                "controls": [{"kind":"text", "key":"signature", "label":"Signature",
+                              "max_length":3, "default":default}]
+            }))
+        };
+        let allowed = "é\t\n";
+        let app = apps.declare("notes", text(allowed), &known).unwrap();
+        assert_eq!(app.values["signature"], allowed);
+        for value in [allowed, "", "a\0", "b\u{7}", "abcd"] {
+            let valid = value == allowed || value.is_empty();
+            let change = BTreeMap::from([("signature".into(), json!(value))]);
+            assert_eq!(apps.change("notes", change, &known).is_ok(), valid);
+            assert_eq!(apps.declare("notes", text(value), &known).is_ok(), valid);
+        }
     }
 
     #[test]
@@ -941,6 +976,22 @@ mod http_tests {
         peer: &str,
         body: Value,
     ) -> (StatusCode, Value) {
+        let body = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
+        call_raw(server, method, path, key, peer, body).await
+    }
+
+    async fn call_raw(
+        server: &Arc<Server>,
+        method: &str,
+        path: &str,
+        key: Option<&str>,
+        peer: &str,
+        body: String,
+    ) -> (StatusCode, Value) {
         let mut request = axum::http::Request::builder()
             .method(method)
             .uri(path)
@@ -949,11 +1000,6 @@ mod http_tests {
         if let Some(key) = key {
             request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
         }
-        let body = if body.is_null() {
-            String::new()
-        } else {
-            body.to_string()
-        };
         let mut request = request.body(Body::from(body)).unwrap();
         request
             .extensions_mut()
@@ -1076,9 +1122,11 @@ mod http_tests {
             "/v1/apps/x",
             None,
             HERE,
-            json!("not json {"),
+            json!("wrong shape"),
         )
         .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call_raw(&server, "PUT", "/v1/apps/x", None, HERE, "{".into()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let big = json!({"name": "x".repeat(MAX_BODY_BYTES), "controls": []});
         let (status, _) = call(&server, "PUT", "/v1/apps/x", None, HERE, big).await;
