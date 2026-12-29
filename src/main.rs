@@ -219,6 +219,7 @@ async fn serve(settings: Arc<Settings>, port: Option<u16>, for_parent: bool) -> 
     server.move_off_retired_models();
     if models::app_managed() {
         server.library.remove_unlisted();
+        server.library.follow_cohere_context();
     }
     catalogue_updates::follow(Arc::clone(&server));
     let door = network::open(Arc::clone(&server), port.unwrap_or(config.port)).await?;

@@ -60,7 +60,7 @@ impl Storage {
 
 /// One model of the catalogue: where its file comes from, and its card as a
 /// client draws it.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelFile {
     #[serde(deserialize_with = "kept")]
     pub id: ModelId,
@@ -194,7 +194,7 @@ fn is_day(text: &str) -> bool {
 }
 
 /// A compiled CoreML package on Hugging Face, kept as a folder.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct CoremlPackage {
     /// The folder's name, which FluidAudio's shim expects.
     folder: String,
@@ -237,7 +237,7 @@ fn coreml_files(url: &str) -> Vec<(String, String)> {
 }
 
 /// One strength on a card.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Meter {
     pub label: String,
     pub value: MeterValue,
@@ -245,7 +245,7 @@ pub struct Meter {
 
 /// A number is that many dots of five, a text is shown as it is, and true or
 /// false is a yes or a no.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MeterValue {
     Dots(u8),
@@ -540,6 +540,7 @@ struct Download {
     cancelled: Arc<AtomicBool>,
 }
 
+mod cohere;
 mod custom;
 pub use custom::{is_custom, Import, ImportLocation, Imported};
 
@@ -548,6 +549,7 @@ pub struct Library {
     directory: PathBuf,
     custom: custom::Registry,
     downloads: Mutex<HashMap<&'static str, Download>>,
+    context_changed: tokio::sync::Notify,
     http: reqwest::Client,
     /// Told when a download starts, moves on or ends, and when a model goes.
     changes: Changes,
@@ -567,6 +569,7 @@ impl Library {
             directory: home.file("models"),
             custom: custom::Registry::open(home),
             downloads: Mutex::new(HashMap::new()),
+            context_changed: tokio::sync::Notify::new(),
             http: reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .read_timeout(std::time::Duration::from_secs(30))
@@ -575,12 +578,18 @@ impl Library {
         }
     }
 
-    fn offered(&self) -> impl Iterator<Item = Arc<ModelFile>> {
+    fn offered(&self) -> impl Iterator<Item = Arc<ModelFile>> + '_ {
         catalogue()
             .models
             .iter()
             .filter(|m| !is_custom(m.id))
             .cloned()
+            .map(|mut model| {
+                if model.id == cohere::ID && self.context_ready(&model) {
+                    Arc::make_mut(&mut model).vocabulary = true;
+                }
+                model
+            })
             .chain(self.custom.models())
     }
 
@@ -598,10 +607,15 @@ impl Library {
         let Ok(entries) = std::fs::read_dir(&self.directory) else {
             return;
         };
-        let kept: HashSet<String> = catalogue()
+        let mut kept: HashSet<String> = catalogue()
             .offered()
             .flat_map(|model| [model.file.clone(), format!("{}.device", model.file)])
             .collect();
+        if let Some(model) = catalogue().speech_model(cohere::ID) {
+            if self.path(model).is_file() {
+                kept.insert(format!("{}.{}", model.file, cohere::EXTENSION));
+            }
+        }
         for entry in entries.flatten() {
             if kept.contains(&*entry.file_name().to_string_lossy()) {
                 continue;
@@ -790,6 +804,9 @@ impl Library {
         anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "download cancelled");
         // A loaded model's file is mapped: replace it by rename, never rewrite it.
         std::fs::rename(&partial, self.path(model))?;
+        if model.id == cohere::ID {
+            self.context_changed.notify_one();
+        }
         Ok(())
     }
 
@@ -797,12 +814,8 @@ impl Library {
     /// running. The caller unloads the model first.
     pub fn remove(&self, id: &str) -> Result<(), ServerError> {
         let model = self.find(id)?;
-        if let Some(download) = self
-            .downloads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(model.id)
-        {
+        let downloads = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(download) = downloads.get(model.id) {
             download.cancelled.store(true, Ordering::Relaxed);
         }
         if is_custom(id) {
@@ -810,9 +823,16 @@ impl Library {
             self.changes.tell();
             return Ok(());
         }
+        if model.id == cohere::ID {
+            let _ = std::fs::remove_file(self.note(&model, cohere::EXTENSION));
+        }
         let _ = std::fs::remove_file(self.note(&model, "device"));
         self.changes.tell();
-        match model.storage.remove(&self.path(&model)) {
+        let removed = model.storage.remove(&self.path(&model));
+        if model.id == cohere::ID {
+            self.context_changed.notify_one();
+        }
+        match removed {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(
                 ServerError::upstream(format!("{} could not be removed: {error}", model.name)),
             ),
