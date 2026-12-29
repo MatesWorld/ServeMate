@@ -1576,6 +1576,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answering_a_recommendation_keeps_the_saved_cleanup_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path());
+        let choose = r#"{"cleanup_provider":"local","cleanup_model":"s1_mini"}"#;
+        let (code, _) = call(&server, "PUT", "/v1/settings", None, HERE, choose).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(
+            server.new_models(&server.settings.get()),
+            ["minidictate_01"]
+        );
+
+        let answer = r#"{"answered_new_models":["minidictate_01"]}"#;
+        let (code, _) = call(&server, "PUT", "/v1/settings", None, HERE, answer).await;
+        assert_eq!(code, StatusCode::OK);
+        let saved = Settings::open(Home::at(dir.path())).unwrap().get();
+        assert!(server.new_models(&saved).is_empty());
+        assert_eq!(saved.answered_new_models, ["minidictate_01"]);
+        assert_eq!(saved.cleanup.unwrap().model.as_deref(), Some("s1_mini"));
+    }
+
+    #[tokio::test]
     async fn api_keys_require_a_local_owner_and_an_explicit_value() {
         let dir = tempfile::tempdir().unwrap();
         let server = server(dir.path());

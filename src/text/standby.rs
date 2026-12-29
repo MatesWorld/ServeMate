@@ -144,8 +144,14 @@ mod tests {
     #[tokio::test]
     async fn a_failed_preparation_allows_a_fresh_attempt() {
         let slot = Standby::new();
-        slot.prepare(1, true, async { None });
-        assert_eq!(slot.take(&1).await, None);
+        let (failed, finished) = oneshot::channel();
+        slot.prepare(1, true, async move {
+            failed.send(()).unwrap();
+            None
+        });
+        // On this single-threaded runtime the failed task runs to completion
+        // before we resume. Taking the slot here would hide a stale entry.
+        finished.await.unwrap();
         slot.prepare(1, true, async { Some(2) });
         assert_eq!(slot.take(&1).await, Some(2));
     }

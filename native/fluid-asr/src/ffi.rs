@@ -25,6 +25,7 @@ extern "C" {
         ctx: *mut c_void,
     ) -> *mut c_char;
     pub fn tm_asr_cancel();
+    pub fn tm_asr_keep_warm(folder: *const c_char);
     pub fn tm_asr_unload();
     pub fn tm_asr_free_string(ptr: *mut c_char);
 }

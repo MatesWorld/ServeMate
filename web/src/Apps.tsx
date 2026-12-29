@@ -2,7 +2,8 @@
 // (see `docs/apps.md`). An app sends data only: the page draws every
 // control with its own parts, and shows the app's words as plain text.
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useTextDraft } from "./hooks/useTextDraft";
 import { Button } from "@/components/shadcn/button";
 import { fieldChrome } from "@/components/shared/dialogChrome";
 import {
@@ -264,25 +265,16 @@ function TextControl({
   control: Extract<Control, { kind: "text" }>;
 }) {
   const saved = (app.values[control.key] as string | undefined) ?? "";
-  const [draft, setDraft] = useState(saved);
-  // A change from elsewhere shows, unless the owner is typing.
-  useEffect(() => setDraft(saved), [saved]);
-  const save = () => {
-    if (draft !== saved) void changeApp(app, { [control.key]: draft });
-  };
+  const field = useTextDraft(saved, async (value) =>
+    Boolean(await changeApp(app, { [control.key]: value })),
+  );
   return (
     <Row title={control.label}>
       <input
         aria-label={control.label}
         placeholder={control.placeholder}
         maxLength={control.max_length ?? 500}
-        value={draft}
-        onChange={(event) => setDraft(event.target.value)}
-        onBlur={save}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") save();
-          if (event.key === "Escape") setDraft(saved);
-        }}
+        {...field}
         className={`${fieldChrome} block h-[34px] w-[172px] px-3 py-1.5 text-caption text-text-primary outline-none`}
       />
     </Row>

@@ -126,6 +126,7 @@ struct TokenResponse {
 pub struct ChatGpt {
     settings: Arc<Settings>,
     http: reqwest::Client,
+    models_url: String,
     /// Held across a token refresh, so two requests never spend the same
     /// refresh token: OpenAI replaces it on every use.
     refreshing: Mutex<()>,
@@ -151,6 +152,7 @@ impl ChatGpt {
     pub fn new(settings: Arc<Settings>) -> Self {
         Self {
             settings,
+            models_url: format!("{RESOURCE}/models"),
             http: reqwest::Client::builder()
                 .pool_idle_timeout(Duration::from_secs(600))
                 .tcp_keepalive(Duration::from_secs(30))
@@ -175,13 +177,23 @@ impl ChatGpt {
     }
 
     pub async fn status(&self) -> ProviderStatus {
-        let saved = self.saved();
-        let signed_in = saved.as_ref().is_some_and(|saved| saved.tokens.is_some());
-        let models = if signed_in {
-            self.models().await.unwrap_or_default()
+        let account = || self.saved().filter(|saved| saved.tokens.is_some());
+        let mut saved = account();
+        let models = if saved.is_some() {
+            match self.models().await {
+                Ok(models) => models,
+                Err(error) => {
+                    // A rejected token may have been cleared or replaced during the request.
+                    if error.problem == Problem::NotSignedIn {
+                        saved = account();
+                    }
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
+        let signed_in = saved.is_some();
         let default_model = self.default_model(&models);
         let effort = cleanup_effort(
             default_model.as_deref().unwrap_or_default(),
@@ -201,7 +213,7 @@ impl ChatGpt {
             link: None,
             writing_style: true,
             result: true,
-            account: saved.filter(|_| signed_in).and_then(|saved| saved.account),
+            account: saved.and_then(|saved| saved.account),
             dictation_model: None,
             default_model,
             models,
@@ -540,7 +552,7 @@ impl ChatGpt {
         let token = self.access_token().await?;
         let response = self
             .http
-            .get(format!("{RESOURCE}/models"))
+            .get(&self.models_url)
             .timeout(MODEL_LIST_TIMEOUT)
             .bearer_auth(&token)
             .send()
@@ -1074,6 +1086,54 @@ mod tests {
         )
         .await
         .contains("different install"));
+    }
+
+    #[tokio::test]
+    async fn status_reflects_a_rejected_model_list_token_but_keeps_a_temporary_failure_signed_in() {
+        use axum::http::StatusCode;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let routes = axum::Router::new()
+            .route(
+                "/offline",
+                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            )
+            .route("/rejected", get(|| async { StatusCode::UNAUTHORIZED }));
+        let serving = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = ChatGpt::new(Arc::new(Settings::open(Home::at(dir.path())).unwrap()));
+        provider
+            .settings
+            .home()
+            .write(
+                SIGN_IN_FILE,
+                &SignIn {
+                    client_id: "test".into(),
+                    tokens: Some(Tokens {
+                        access_token: "test".into(),
+                        refresh_token: "test".into(),
+                        expires_at: now() + 3600,
+                    }),
+                    id_token: None,
+                    account: Some("owner@example.com".into()),
+                },
+            )
+            .unwrap();
+        provider.models_url = format!("http://{address}/offline");
+        let status = provider.status().await;
+        assert!(status.ready);
+        assert_eq!(status.account.as_deref(), Some("owner@example.com"));
+        assert!(provider.models.lock().await.failed.is_some());
+
+        provider.check_again().await;
+        provider.models_url = format!("http://{address}/rejected");
+        let status = provider.status().await;
+        assert!(!status.ready);
+        assert_eq!(status.problem, Some(Problem::NotSignedIn));
+        assert_eq!(status.action, Some(Action::SignIn));
+        assert!(status.account.is_none());
+        assert!(provider.saved().unwrap().tokens.is_none());
+        serving.abort();
     }
 
     #[tokio::test]

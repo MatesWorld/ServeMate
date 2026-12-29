@@ -1068,68 +1068,36 @@ mod tests {
 
     #[tokio::test]
     async fn complete_text_rejects_tool_items_server_requests_and_model_reroute() {
-        // Rejects non-message tool item.
-        let (mut harness, server) = mock_harness(|mut lines, mut writer| async move {
-            let start: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            let thread_res = json!({"id": start["id"], "result": {"thread": {"id": "th_1"}, "model": MODEL, "modelProvider": "openai"}});
-            writer.write_all(format!("{thread_res}\n").as_bytes()).await.unwrap();
-            let turn: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            let turn_res = json!({"id": turn["id"], "result": {"turn": {"id": "tu_1"}}});
-            writer.write_all(format!("{turn_res}\n").as_bytes()).await.unwrap();
-            let tool = json!({"method":"item/completed","params":{"threadId":"th_1","turnId":"tu_1","item":{"type":"commandExecution","command":"whoami"}}});
-            writer.write_all(format!("{tool}\n").as_bytes()).await.unwrap();
-        }).await;
-        assert_eq!(
-            harness
-                .complete_text("Clean.", "hi")
-                .await
-                .unwrap_err()
-                .problem,
-            Problem::Upstream
-        );
-        server.await.unwrap();
-
-        // Rejects server-initiated JSON-RPC request.
-        let (mut harness, server) = mock_harness(|mut lines, mut writer| async move {
-            let start: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            let thread_res = json!({"id": start["id"], "result": {"thread": {"id": "th_1"}, "model": MODEL, "modelProvider": "openai"}});
-            writer.write_all(format!("{thread_res}\n").as_bytes()).await.unwrap();
-            let turn: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            let turn_res = json!({"id": turn["id"], "result": {"turn": {"id": "tu_1"}}});
-            writer.write_all(format!("{turn_res}\n").as_bytes()).await.unwrap();
-            let req = json!({"id": 99, "method": "item/commandExecution/requestApproval", "params": {}});
-            writer.write_all(format!("{req}\n").as_bytes()).await.unwrap();
-        }).await;
-        assert_eq!(
-            harness
-                .complete_text("Clean.", "hi")
-                .await
-                .unwrap_err()
-                .problem,
-            Problem::Upstream
-        );
-        server.await.unwrap();
-
-        // Rejects model/rerouted notification.
-        let (mut harness, server) = mock_harness(|mut lines, mut writer| async move {
-            let start: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            let thread_res = json!({"id": start["id"], "result": {"thread": {"id": "th_1"}, "model": MODEL, "modelProvider": "openai"}});
-            writer.write_all(format!("{thread_res}\n").as_bytes()).await.unwrap();
-            let turn: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-            let turn_res = json!({"id": turn["id"], "result": {"turn": {"id": "tu_1"}}});
-            writer.write_all(format!("{turn_res}\n").as_bytes()).await.unwrap();
-            let rerouted = json!({"method":"model/rerouted","params":{"threadId":"th_1","toModel":"other"}});
-            writer.write_all(format!("{rerouted}\n").as_bytes()).await.unwrap();
-        }).await;
-        assert_eq!(
-            harness
-                .complete_text("Clean.", "hi")
-                .await
-                .unwrap_err()
-                .problem,
-            Problem::Upstream
-        );
-        server.await.unwrap();
+        for forbidden in [
+            json!({"method":"item/completed","params":{"threadId":"th_1","turnId":"tu_1","item":{"type":"commandExecution","command":"whoami"}}}),
+            json!({"id":99,"method":"item/commandExecution/requestApproval","params":{}}),
+            json!({"method":"model/rerouted","params":{"threadId":"th_1","toModel":"other"}}),
+        ] {
+            let (mut harness, server) = mock_harness(|mut lines, mut writer| async move {
+                let start: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let thread = json!({"id":start["id"],"result":{"thread":{"id":"th_1"},"model":MODEL,"modelProvider":"openai"}});
+                writer.write_all(format!("{thread}\n").as_bytes()).await.unwrap();
+                let turn: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                // Ignoring the forbidden message must lead to a successful reply, not EOF.
+                for message in [
+                    json!({"id":turn["id"],"result":{"turn":{"id":"tu_1"}}}),
+                    forbidden,
+                    json!({"method":"item/completed","params":{"threadId":"th_1","turnId":"tu_1","item":{"type":"agentMessage","phase":"final_answer","text":"Hi."}}}),
+                    json!({"method":"turn/completed","params":{"threadId":"th_1","turn":{"id":"tu_1","status":"completed"}}}),
+                ] {
+                    writer.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+                }
+            }).await;
+            assert_eq!(
+                harness
+                    .complete_text("Clean.", "hi")
+                    .await
+                    .unwrap_err()
+                    .problem,
+                Problem::Upstream
+            );
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]

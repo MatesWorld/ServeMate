@@ -179,6 +179,13 @@ actor ShimRuntime {
         )
     }
 
+    /// Use only the active engine. Never load or adopt a staged model for silence.
+    func keepWarm(directory: URL) async throws {
+        guard let speechManager, loadedDirectory == directory,
+              loadedModel?.folder == directory.lastPathComponent else { return }
+        _ = try await speechManager.transcribeWithTimings(Array(repeating: 0, count: 16_000))
+    }
+
     /// Loads the speech model before recording can be advertised as ready.
     func prewarm(model: SpeechModel, directory: URL) async throws {
         _ = try await speechManager(for: model, directory: directory)

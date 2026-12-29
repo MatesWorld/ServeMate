@@ -41,6 +41,7 @@ jobs:
         working-directory: web
         run: |
           bun install --frozen-lockfile
+          bun test
           bun run build
       - name: Check src/page.html is that build
         run: git diff --stat --exit-code -- src/page.html

@@ -52,7 +52,7 @@ function leave(node: HTMLElement) {
   originals.forEach((original, index) => {
     const copy = copies[index];
     if (
-      original instanceof HTMLInputElement ||
+      (original instanceof HTMLInputElement && original.type !== "file") ||
       original instanceof HTMLTextAreaElement ||
       original instanceof HTMLSelectElement
     ) {

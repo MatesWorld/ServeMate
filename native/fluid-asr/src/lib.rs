@@ -181,6 +181,13 @@ impl FluidAsr {
         unsafe { ffi::tm_asr_cancel() };
     }
 
+    /// Decode silence only if this exact package is already active and idle.
+    pub fn keep_warm(&self, folder: &Path) {
+        let path =
+            CString::new(folder.to_string_lossy().into_owned()).expect("folder contains NUL");
+        unsafe { ffi::tm_asr_keep_warm(path.as_ptr()) };
+    }
+
     /// Releases the loaded CoreML models.
     pub fn unload(&self) {
         unsafe { ffi::tm_asr_unload() };
