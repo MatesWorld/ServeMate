@@ -3,6 +3,14 @@
 Source: crates.io `transcribe-cpp-sys` 0.6.0 (transcribe.cpp and its ggml),
 MIT licensed. The upstream source and licenses are preserved here.
 
+Cohere Transcribe 2 (`src/arch/cohere_v2`) accepts English vocabulary on
+imports with a second set of decoder matrices named `context.dec.*`.
+TalkMate's `scripts/cohere-context/convert_gguf.py` builds them with
+[Diarize Context v2.3](https://huggingface.co/diarize-io/cohere-transcribe-2.0-context-lora).
+The original decoder handles other languages, automatic detection and
+requests without hints. An empty, truncated or looping result retries on
+that decoder before word alignment, reusing the encoded audio.
+
 Fluid Speech Pro is Parakeet TDT 0.6B v3 with one extra block between the
 subsampling (`pre_encode`) and the first Conformer layer:
 `x + Linear(GELU(DepthwiseConv1d(Linear(LayerNorm(x)))))`. Upstream

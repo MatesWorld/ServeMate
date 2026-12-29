@@ -71,6 +71,7 @@ struct KvCache {
 struct CohereV2Model final : public transcribe_model {
     HParams        hparams;
     Weights        weights;
+    std::optional<Weights> context_weights;
     TextProcessor  text;
     ggml_context * ctx_meta = nullptr;
 

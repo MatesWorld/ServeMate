@@ -26,6 +26,8 @@
 #include "transcribe-log.h"
 #include "transcribe-mel.h"
 #include "transcribe-meta.h"
+#include "transcribe-prompting.h"
+#include "transcribe-repetition-guard.h"
 #include "weights.h"
 
 #include <algorithm>
@@ -39,6 +41,7 @@
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -167,28 +170,33 @@ transcribe_status promote_weights_to_f32(CohereV2Model & m) {
     if (!promotes_weights(m)) {
         return TRANSCRIBE_OK;
     }
-    std::vector<ggml_tensor **> slots;
-    for (ggml_tensor ** s : m.weights.all_slots()) {
+    auto slots = m.weights.all_slots();
+    if (m.context_weights) {
+        auto extra = m.context_weights->all_slots();
+        slots.insert(slots.end(), extra.begin(), extra.end());
+    }
+    // Both decoders refer to the same encoder and normalization tensors.
+    // Allocate one F32 copy per source, then update all its references.
+    std::unordered_map<ggml_tensor *, ggml_tensor *> promoted;
+    for (ggml_tensor ** s : slots) {
         if ((*s)->type == GGML_TYPE_BF16 || (*s)->type == GGML_TYPE_F16) {
-            slots.push_back(s);
+            promoted.emplace(*s, nullptr);
         }
     }
-    if (slots.empty()) {
+    if (promoted.empty()) {
         return TRANSCRIBE_OK;
     }
     ggml_init_params ip{};
-    ip.mem_size   = (slots.size() + 1) * ggml_tensor_overhead() + 256;
+    ip.mem_size   = (promoted.size() + 1) * ggml_tensor_overhead() + 256;
     ip.mem_buffer = nullptr;
     ip.no_alloc   = true;
     m.f32_ctx     = ggml_init(ip);
     if (m.f32_ctx == nullptr) {
         return TRANSCRIBE_ERR_OOM;
     }
-    std::vector<ggml_tensor *> dst(slots.size());
-    for (size_t i = 0; i < slots.size(); ++i) {
-        const ggml_tensor * src = *slots[i];
-        dst[i]                  = ggml_new_tensor(m.f32_ctx, GGML_TYPE_F32, ggml_n_dims(src), src->ne);
-        ggml_set_name(dst[i], ggml_get_name(src));
+    for (auto & [src, dst] : promoted) {
+        dst = ggml_new_tensor(m.f32_ctx, GGML_TYPE_F32, ggml_n_dims(src), src->ne);
+        ggml_set_name(dst, ggml_get_name(src));
     }
     m.f32_buffer = ggml_backend_alloc_ctx_tensors(m.f32_ctx, m.plan.primary);
     if (m.f32_buffer == nullptr) {
@@ -200,8 +208,7 @@ transcribe_status promote_weights_to_f32(CohereV2Model & m) {
     std::vector<uint8_t> raw;
     std::vector<float>   f32;
     size_t               n_params = 0;
-    for (size_t i = 0; i < slots.size(); ++i) {
-        ggml_tensor * src = *slots[i];
+    for (const auto & [src, dst] : promoted) {
         const int64_t n   = ggml_nelements(src);
         raw.resize(ggml_nbytes(src));
         f32.resize(static_cast<size_t>(n));
@@ -211,11 +218,15 @@ transcribe_status promote_weights_to_f32(CohereV2Model & m) {
         } else {
             ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(raw.data()), f32.data(), n);
         }
-        ggml_backend_tensor_set(dst[i], f32.data(), 0, f32.size() * sizeof(float));
-        *slots[i] = dst[i];
+        ggml_backend_tensor_set(dst, f32.data(), 0, f32.size() * sizeof(float));
         n_params += static_cast<size_t>(n);
     }
-    log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: promoted %zu BF16/F16 weights (%.1f M params) to F32", kTag, slots.size(),
+    for (auto ** slot : slots) {
+        if (auto it = promoted.find(*slot); it != promoted.end()) {
+            *slot = it->second;
+        }
+    }
+    log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: promoted %zu BF16/F16 weights (%.1f M params) to F32", kTag, promoted.size(),
             static_cast<double>(n_params) / 1e6);
     return TRANSCRIBE_OK;
 }
@@ -376,6 +387,13 @@ transcribe_status load_header(Loader &                             loader,
     if (const auto st = m->text.load(loader.gguf()); st != TRANSCRIBE_OK) {
         return st;
     }
+    // Only a model carrying a second, trained decoder can take spelling hints.
+    // Report this during the metadata-only probe used by model imports too.
+    const auto & prefix = m->hparams.prompt_prefix_ids;
+    const bool context = gguf_find_tensor(loader.gguf(), "context.dec.embed.token.weight") >= 0 &&
+                         prefix.size() >= 3 && m->text.token(prefix[1]) == "<|startofcontext|>" &&
+                         m->text.token(prefix[2]) == "<|startoftranscript|>";
+    transcribe::set_feature(m.get(), TRANSCRIBE_FEATURE_VOCABULARY, context);
     if (m->text.n_tokens() != m->hparams.vocab_size) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: tokenizer has %d tokens, decoder vocab_size %d", kTag,
                 m->text.n_tokens(), m->hparams.vocab_size);
@@ -454,6 +472,23 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
     log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: %s weights: pre-encode depthwise convs %s on the CPU", kTag,
             m->quantized_weights ? "quantized" : "reference-dtype",
             m->quantized_weights ? "use the direct op" : "keep the im2col form");
+    if (transcribe::has_feature(m, TRANSCRIBE_FEATURE_VOCABULARY)) {
+        // Match file types before CPU promotion and before packing views
+        // of the original matrices.
+        auto & ctx = m->context_weights.emplace(m->weights);
+        for (auto ** slot : ctx.all_slots()) {
+            const std::string name = ggml_get_name(*slot);
+            if (name.rfind("dec.", 0) != 0 || ggml_n_dims(*slot) != 2) {
+                continue;
+            }
+            auto * adapted = ggml_get_tensor(m->ctx_meta, ("context." + name).c_str());
+            if (!adapted || adapted->type != (*slot)->type || !ggml_are_same_shape(adapted, *slot)) {
+                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: missing or incompatible context.%s", kTag, name.c_str());
+                return TRANSCRIBE_ERR_GGUF;
+            }
+            *slot = adapted;
+        }
+    }
     if (const auto st = promote_weights_to_f32(*m); st != TRANSCRIBE_OK) {
         return st;
     }
@@ -486,6 +521,7 @@ transcribe_status init_context(transcribe_model *                model,
 // ---------------------------------------------------------------------------
 
 struct RunConfig {
+    std::vector<int32_t>      context_prompt;
     std::vector<int32_t>      prompt;
     std::string               language;  // a code, or "auto"
     transcribe_timestamp_kind ts_kind = TRANSCRIBE_TIMESTAMPS_WORD;
@@ -582,6 +618,36 @@ transcribe_status make_run_config(CohereV2Session *             s,
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: n_ctx %d leaves no room for the %zu-token prompt", kTag, rc.cap,
                 rc.prompt.size());
         return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (m->context_weights && params && params->n_vocabulary > 0 && rc.language == "en" && style == "verbatim") {
+        // Fit whole terms in priority order. Reserve at least half the sequence
+        // for speech. A term containing an unknown or control token must not
+        // suppress the rest of the list. Encode the joined string as in v2.3.
+        const int budget = rc.cap / 2 - static_cast<int>(rc.prompt.size());
+        std::string list;
+        std::vector<int32_t> ids;
+        for (int i = 0; i < std::min(params->n_vocabulary, 50) && budget > 0; ++i) {
+            const char * term = params->vocabulary[i];
+            if (std::strlen(term) > 256) {
+                continue;
+            }
+            auto clean = prompting::strip(term);
+            if (clean.empty() || clean.find_first_of(";\r\n") != std::string::npos ||
+                clean.find("<|") != std::string::npos) {
+                continue;
+            }
+            auto candidate = list.empty() ? clean : list + "; " + clean;
+            auto encoded = m->text.encode(candidate);
+            if (!encoded.empty() && static_cast<int>(encoded.size()) <= budget &&
+                std::none_of(encoded.begin(), encoded.end(), [&](int id) { return m->text.is_special(id); })) {
+                list = std::move(candidate);
+                ids  = std::move(encoded);
+            }
+        }
+        if (!ids.empty()) {
+            rc.context_prompt = rc.prompt;
+            rc.context_prompt.insert(rc.context_prompt.begin() + 2, ids.begin(), ids.end());
+        }
     }
     rc.kv_type = (s->kv_type == TRANSCRIBE_KV_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
     return TRANSCRIBE_OK;
@@ -821,7 +887,6 @@ struct StreamOut {
 };
 
 struct DecodeRequest {
-    const std::vector<int32_t> * prompt    = nullptr;
     int                          cap       = 0;
     ggml_type                    kv_type   = GGML_TYPE_F32;
     DumpLevel                    dump      = DumpLevel::None;  // single stream only
@@ -849,16 +914,17 @@ KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n
 // (truncated). Polls cancellation between steps; on abort returns
 // TRANSCRIBE_ERR_ABORTED with the tokens generated so far in `outs`.
 //
-// No repetition stop (transcribe::stop_on_repetition): the reference
-// generate() has none, and parity comes first; a looping transcript runs to
-// the cap and is reported as truncated.
-transcribe_status decode_streams(CohereV2Session *                    s,
-                                 CohereV2Model *                      m,
-                                 const std::vector<const Encoded *> & encs,
-                                 const DecodeRequest &                req,
-                                 std::vector<StreamOut> &             outs) {
+// Leave the original decoder's stopping rules unchanged.
+transcribe_status decode_pass(CohereV2Session *                    s,
+                              CohereV2Model *                      m,
+                              const std::vector<const Encoded *> & encs,
+                              const DecodeRequest &                req,
+                              const RunConfig &                    rc,
+                              bool                                 use_context,
+                              std::vector<StreamOut> &             outs) {
     const HParams &              hp     = m->hparams;
-    const std::vector<int32_t> & prompt = *req.prompt;
+    const auto & weights = use_context ? *m->context_weights : m->weights;
+    const auto & prompt  = use_context ? rc.context_prompt : rc.prompt;
     const int                    B      = static_cast<int>(encs.size());
     const int                    P      = static_cast<int>(prompt.size());
     const int                    eos    = hp.eos_id;
@@ -881,7 +947,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         if (const auto st = new_compute_ctx(s, 4096, 1024); st != TRANSCRIBE_OK) {
             return st;
         }
-        CrossKvGraph cg = build_cross_kv_graph(s->compute_ctx, m->weights, hp, *c);
+        CrossKvGraph cg = build_cross_kv_graph(s->compute_ctx, weights, hp, *c);
         if (const auto st = alloc_and_compute(
                 s, cg.graph,
                 [&]() {
@@ -913,7 +979,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         if (const auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
             return st;
         }
-        DecodeGraph          dg = build_decode_graph(s->compute_ctx, m->weights, hp, streams, opt);
+        DecodeGraph          dg = build_decode_graph(s->compute_ctx, weights, hp, streams, opt);
         std::vector<int32_t> toks;
         toks.reserve(static_cast<size_t>(P) * B);
         for (int b = 0; b < B; ++b) {
@@ -996,7 +1062,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                 if (const auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
                     return st;
                 }
-                sg        = build_decode_graph(s->compute_ctx, m->weights, hp, act, opt);
+                sg        = build_decode_graph(s->compute_ctx, weights, hp, act, opt);
                 sg_active = active;
                 ggml_backend_sched_reset(s->sched);
                 if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(s->sched, sg.graph, kTag)) {
@@ -1021,7 +1087,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                     ws.n_past = req.cap - 2;
                 }
                 if (new_compute_ctx(s, 65536, 16384) == TRANSCRIBE_OK) {
-                    DecodeGraph wg = build_decode_graph(s->compute_ctx, m->weights, hp, worst, opt);
+                    DecodeGraph wg = build_decode_graph(s->compute_ctx, weights, hp, worst, opt);
                     ggml_backend_sched_reset(s->sched);
                     ggml_backend_sched_reserve(s->sched, wg.graph);
                 }
@@ -1030,7 +1096,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
             if (const auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
                 return st;
             }
-            dg = build_decode_graph(s->compute_ctx, m->weights, hp, act, opt);
+            dg = build_decode_graph(s->compute_ctx, weights, hp, act, opt);
             if (const auto st = alloc_and_compute(
                     s, dg.graph, [&]() { fill_decode_inputs(dg, hp, act, 1, toks); }, "decode step");
                 st != TRANSCRIBE_OK) {
@@ -1058,6 +1124,9 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                 continue;
             }
             outs[b].generated.push_back(am[i]);
+            if (use_context && stop_on_repetition(outs[b].generated, kTag)) {
+                return TRANSCRIBE_ERR_OUTPUT_REPETITION;
+            }
             if (cur_len >= req.cap) {
                 outs[b].truncated = true;
                 continue;
@@ -1083,7 +1152,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
             DecodeOptions opt;
             opt.n_tok = static_cast<int>(seq.size());
             if (new_compute_ctx(s, 65536, 16384) == TRANSCRIBE_OK) {
-                DecodeGraph dg = build_decode_graph(s->compute_ctx, m->weights, hp, one, opt);
+                DecodeGraph dg = build_decode_graph(s->compute_ctx, weights, hp, one, opt);
                 if (alloc_and_compute(
                         s, dg.graph, [&]() { fill_decode_inputs(dg, hp, one, opt.n_tok, seq); }, "teacher-forced") ==
                     TRANSCRIBE_OK) {
@@ -1093,6 +1162,27 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         }
     }
     return TRANSCRIBE_OK;
+}
+
+// Retry with the unchanged decoder before word alignment, reusing the audio.
+transcribe_status decode_streams(CohereV2Session * s, CohereV2Model * m, const std::vector<const Encoded *> & encs,
+                                 const DecodeRequest & req, const RunConfig & rc, std::vector<StreamOut> & outs) {
+    if (!rc.context_prompt.empty()) {
+        const auto st = decode_pass(s, m, encs, req, rc, true, outs);
+        const auto incomplete = [&](const StreamOut & o) {
+            return o.truncated || m->text.decode(o.generated.data(), o.generated.size()).empty();
+        };
+        if (st == TRANSCRIBE_OK && std::none_of(outs.begin(), outs.end(), incomplete)) {
+            return TRANSCRIBE_OK;
+        }
+        if (st != TRANSCRIBE_OK && st != TRANSCRIBE_ERR_OUTPUT_REPETITION) {
+            return st;
+        }
+        if (s->poll_abort()) {
+            return TRANSCRIBE_ERR_ABORTED;
+        }
+    }
+    return decode_pass(s, m, encs, req, rc, false, outs);
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,12 +1384,11 @@ transcribe_status transcribe_one(CohereV2Session * s,
         const int64_t          t_dec0 = ggml_time_us();
         std::vector<StreamOut> outs;
         DecodeRequest          dr;
-        dr.prompt    = &rc.prompt;
         dr.cap       = rc.cap;
         dr.kv_type   = rc.kv_type;
         dr.dump      = dump;
         dr.long_form = long_form;
-        st           = decode_streams(s, m, { &enc }, dr, outs);
+        st           = decode_streams(s, m, { &enc }, dr, rc, outs);
         if (!outs.empty()) {
             pr.text      = m->text.decode(outs[0].generated.data(), outs[0].generated.size());
             pr.truncated = outs[0].truncated;
@@ -1470,10 +1559,9 @@ transcribe_status run_batch(transcribe_session *          session,
         const int64_t          t_dec0 = ggml_time_us();
         std::vector<StreamOut> outs;
         DecodeRequest          dr;
-        dr.prompt          = &rc.prompt;
         dr.cap             = rc.cap;
         dr.kv_type         = rc.kv_type;
-        const auto    st   = decode_streams(s, m, ep, dr, outs);
+        const auto    st   = decode_streams(s, m, ep, dr, rc, outs);
         const int64_t dt   = ggml_time_us() - t_dec0;
         const int64_t dper = dt / static_cast<int64_t>(ok_idx.size());
         for (size_t i = 0; i < ok_idx.size(); ++i) {
