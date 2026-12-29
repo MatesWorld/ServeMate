@@ -658,6 +658,10 @@ mod tests {
         let hinted = hear(Some("en"), &["Kwilter"]);
         assert!(hinted.text.contains("Kwilter"));
         assert!(hinted.words.iter().any(|w| w.text.contains("Kwilter")));
+        assert_eq!(
+            hear(Some("en"), &["<unk>", "bad;term", "Kwilter"]).text,
+            hinted.text
+        );
         assert_eq!(hear(Some("en"), &[]).text, original.text);
         assert_eq!(hear(Some("en"), &["<|endoftext|>"]).text, original.text);
         for language in [None, Some("de")] {
