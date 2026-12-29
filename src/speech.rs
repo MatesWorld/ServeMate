@@ -44,6 +44,7 @@ pub struct SpeechRequest {
 /// A model that transcribe.cpp holds ready.
 struct Loaded {
     id: &'static str,
+    vocabulary: bool,
     session: Session,
     /// Whether it runs on a graphics card, which slows down when left idle
     /// (see [`Speech::keep_warm`]).
@@ -92,7 +93,10 @@ impl Speech {
                     ServerError::upstream(format!("{} could not transcribe: {error}", model.name))
                 });
         }
-        if loaded.as_ref().map(|loaded| loaded.id) != Some(model.id) {
+        // A background download can add vocabulary to an already warm model.
+        if loaded.as_ref().map(|loaded| (loaded.id, loaded.vocabulary))
+            != Some((model.id, model.vocabulary))
+        {
             // Free the other model before this one takes its memory.
             *loaded = None;
             #[cfg(target_os = "macos")]
@@ -220,6 +224,7 @@ impl Speech {
         log::info!("{} loaded in {:?}", model.name, started.elapsed());
         Ok(Loaded {
             id: model.id,
+            vocabulary: model.vocabulary,
             session,
             cools_down,
         })

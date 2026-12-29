@@ -5,6 +5,9 @@ MIT licensed. The upstream source and licenses are preserved here.
 
 Cohere Transcribe 2 (`src/arch/cohere_v2`) accepts English vocabulary on
 imports with a second set of decoder matrices named `context.dec.*`.
+For the built-in full model, ServeMate also supports a separate
+`.context-v2.3` GGUF with just the adapted `dec.*` matrices. The bundled
+server builds this file locally from a verified adapter download.
 TalkMate's `scripts/cohere-context/convert_gguf.py` builds them with
 [Diarize Context v2.3](https://huggingface.co/diarize-io/cohere-transcribe-2.0-context-lora).
 The original decoder handles other languages, automatic detection and

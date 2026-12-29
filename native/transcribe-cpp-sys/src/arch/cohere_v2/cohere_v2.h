@@ -77,6 +77,8 @@ struct CohereV2Model final : public transcribe_model {
 
     transcribe::BackendPlan                plan;
     transcribe::load_common::WeightStorage weight_storage;
+    ggml_context * context_meta = nullptr;
+    transcribe::load_common::WeightStorage context_storage;
 
     // BF16/F16 -> F32 promoted weights (the weight slots point here).
     ggml_context *        f32_ctx    = nullptr;

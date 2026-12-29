@@ -26,6 +26,7 @@
 #include "transcribe-log.h"
 #include "transcribe-mel.h"
 #include "transcribe-meta.h"
+#include "transcribe-path.h"
 #include "transcribe-prompting.h"
 #include "transcribe-repetition-guard.h"
 #include "weights.h"
@@ -77,6 +78,10 @@ CohereV2Model::~CohereV2Model() {
         ggml_free(ctx_meta);
         ctx_meta = nullptr;
     }
+    if (context_meta != nullptr) {
+        ggml_free(context_meta);
+    }
+    context_storage.reset();
     weight_storage.reset();
     for (auto it = plan.scheduler_list.rbegin(); it != plan.scheduler_list.rend(); ++it) {
         safe_backend_free(*it);
@@ -410,6 +415,55 @@ transcribe_status load_header(Loader &                             loader,
     return TRANSCRIBE_OK;
 }
 
+// Both imported dual-decoder files and the optional companion use the
+// original encoder and norms. Commit only after matching every projection.
+bool bind_context(CohereV2Model & m, ggml_context * meta, const std::string & prefix) {
+    auto ctx = m.weights;
+    for (auto ** slot : ctx.all_slots()) {
+        const std::string name = ggml_get_name(*slot);
+        if (name.rfind("dec.", 0) != 0 || ggml_n_dims(*slot) != 2) {
+            continue;
+        }
+        auto * adapted = ggml_get_tensor(meta, (prefix + name).c_str());
+        if (!adapted || adapted->type != (*slot)->type || !ggml_are_same_shape(adapted, *slot)) {
+            return false;
+        }
+        *slot = adapted;
+    }
+    m.context_weights.emplace(std::move(ctx));
+    return true;
+}
+
+void load_companion(CohereV2Model & m, const std::string & path, const transcribe_model_load_params * params) {
+    const auto & prefix = m.hparams.prompt_prefix_ids;
+    if (path.substr(path.find_last_of("/\\") + 1) != "cohere-transcribe-2.0-Q8_0.gguf" ||
+        prefix.size() < 3 || m.text.token(prefix[1]) != "<|startofcontext|>" ||
+        m.text.token(prefix[2]) != "<|startoftranscript|>") {
+        return;
+    }
+    const std::string file = path + ".context-v2.3";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path_from_utf8(file), ec)) {
+        return;
+    }
+    gguf_init_params gp{};
+    gp.no_alloc = true;
+    gp.ctx = &m.context_meta;
+    auto * data = gguf_init_from_file(file.c_str(), gp);
+    if (!data) {
+        return;
+    }
+    if (bind_context(m, m.context_meta, "") &&
+        load_common::load_weights(file, data, m.context_meta, m.plan, params, kTag, m.context_storage) == TRANSCRIBE_OK) {
+        transcribe::set_feature(&m, TRANSCRIBE_FEATURE_VOCABULARY, true);
+    } else {
+        m.context_weights.reset();
+        m.context_storage.reset();
+        log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: using the original decoder without vocabulary", kTag);
+    }
+    gguf_free(data);
+}
+
 transcribe_status load_weights(Loader & loader, const transcribe_model_load_params * params, transcribe_model * model) {
     auto * m = static_cast<CohereV2Model *>(model);
 
@@ -473,21 +527,11 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
             m->quantized_weights ? "quantized" : "reference-dtype",
             m->quantized_weights ? "use the direct op" : "keep the im2col form");
     if (transcribe::has_feature(m, TRANSCRIBE_FEATURE_VOCABULARY)) {
-        // Match file types before CPU promotion and before packing views
-        // of the original matrices.
-        auto & ctx = m->context_weights.emplace(m->weights);
-        for (auto ** slot : ctx.all_slots()) {
-            const std::string name = ggml_get_name(*slot);
-            if (name.rfind("dec.", 0) != 0 || ggml_n_dims(*slot) != 2) {
-                continue;
-            }
-            auto * adapted = ggml_get_tensor(m->ctx_meta, ("context." + name).c_str());
-            if (!adapted || adapted->type != (*slot)->type || !ggml_are_same_shape(adapted, *slot)) {
-                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: missing or incompatible context.%s", kTag, name.c_str());
-                return TRANSCRIBE_ERR_GGUF;
-            }
-            *slot = adapted;
+        if (!bind_context(*m, m->ctx_meta, "context.")) {
+            return TRANSCRIBE_ERR_GGUF;
         }
+    } else {
+        load_companion(*m, loader.path(), params);
     }
     if (const auto st = promote_weights_to_f32(*m); st != TRANSCRIBE_OK) {
         return st;
