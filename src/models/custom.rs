@@ -614,6 +614,58 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires SERVEMATE_TEST_COHERE_CONTEXT pointing to the dual-decoder GGUF"]
+    async fn cohere_context_import_keeps_the_original_decoder() {
+        use crate::speech::{Speech, SpeechRequest};
+        use base64::Engine;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::at(tmp.path());
+        let lib = Arc::new(Library::new(&home));
+        let path = PathBuf::from(crate::config::env("TEST_COHERE_CONTEXT").unwrap());
+        let source =
+            Import::Location(serde_json::from_value(serde_json::json!({"path":path})).unwrap());
+        let Imported::Added { id, .. } = lib
+            .import(source, &LocalText::new(lib.clone()))
+            .await
+            .unwrap()
+        else {
+            panic!("Expected a local model");
+        };
+        let card = lib.model(&id, ModelKind::Speech).unwrap();
+        assert!(card.vocabulary && card.token_times && card.language);
+        let engine = Speech::new(lib);
+        let clip = include_bytes!("../../resources/device-test/medium.wav");
+        let reader = hound::WavReader::new(std::io::Cursor::new(clip)).unwrap();
+        let samples: Vec<_> = reader
+            .into_samples::<i16>()
+            .flat_map(|s| s.unwrap().to_le_bytes())
+            .collect();
+        let hear = |language: Option<&str>, terms: &[&str]| {
+            let request = SpeechRequest {
+                model: id.clone(),
+                audio: base64::engine::general_purpose::STANDARD.encode(&samples),
+                token_times: true,
+                language: language.map(String::from),
+                vocabulary: terms.iter().map(|s| s.to_string()).collect(),
+            };
+            engine
+                .transcribe(&request, &transcribe_cpp::CancelToken::new())
+                .unwrap()
+        };
+        let original = hear(Some("en"), &[]);
+        assert!(original.text.contains("Quilter"));
+        let hinted = hear(Some("en"), &["Kwilter"]);
+        assert!(hinted.text.contains("Kwilter"));
+        assert!(hinted.words.iter().any(|w| w.text.contains("Kwilter")));
+        assert_eq!(hear(Some("en"), &[]).text, original.text);
+        assert_eq!(hear(Some("en"), &["<|endoftext|>"]).text, original.text);
+        for language in [None, Some("de")] {
+            assert_eq!(hear(language, &["Kwilter"]).text, hear(language, &[]).text);
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires SERVEMATE_TEST_TEXT_MODEL and SERVEMATE_TEST_SPEECH_MODEL"]
     async fn import_real_models() {
         let tmp = tempfile::tempdir().unwrap();
