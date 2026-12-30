@@ -76,8 +76,14 @@ export function appGroups(app: App, status: Status) {
         label: "Languages",
         offered: speech.languages,
       });
-    const locked = combined(route, status.cloud?.smart);
-    if (locked ? route === "codex" : followsStyle(status)) {
+    const locked = combined(
+      route,
+      status.cloud?.smart,
+      status.cloud?.openai_realtime,
+    );
+    if (
+      locked ? route === "codex" || route === "openai_api" : followsStyle(status)
+    ) {
       cleanup.push({ kind: "style", label: "Writing style" });
       cleanup.push({ kind: "automatic", label: "Automatic styling" });
     }
@@ -165,8 +171,12 @@ function AppControl({
     case "cleanup": {
       const plan = cleanupPlan(status);
       const route = status.cloud?.speech;
-      const locked = combined(route, status.cloud?.smart);
-      const tip = cleanupTip(route);
+      const locked = combined(
+        route,
+        status.cloud?.smart,
+        status.cloud?.openai_realtime,
+      );
+      const tip = cleanupTip(route, status.cloud?.openai_realtime);
       return (
         <Setting
           row={

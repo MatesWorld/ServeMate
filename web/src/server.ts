@@ -172,6 +172,7 @@ export type Status = {
     smart: boolean;
     delay: string;
     openai_batch: boolean;
+    openai_realtime?: boolean;
     gemini_batch: boolean;
   };
   computer: string;

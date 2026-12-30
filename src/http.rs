@@ -805,11 +805,20 @@ async fn api_dictate(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
-    Json(audio): Json<cloud::Audio>,
+    Json(mut audio): Json<cloud::Audio>,
 ) -> Result<Json<GeneratedText>, Failure> {
     match &caller {
         Caller::Owner => this_computer_only(peer, &headers)?,
-        Caller::Device(_) if server.may_transcribe_with(&caller, &id) => {}
+        Caller::Device(_) if server.may_transcribe_with(&caller, &id) => {
+            if id == cloud::OPENAI
+                && audio
+                    .requested_realtime()
+                    .is_some_and(|want| want != server.settings.get().cloud.openai_realtime)
+            {
+                return Err(not_the_owner());
+            }
+            audio.drop_image();
+        }
         Caller::Device(_) => return Err(not_the_owner()),
     }
     Ok(Json(cloud::transcribe(&server.settings, &id, audio).await?))
@@ -831,7 +840,7 @@ async fn live_api(
     }
     let key = cloud::key(&server.settings, &id).await?;
     Ok(ws
-        .max_message_size(65536)
+        .max_message_size(4 * 1024 * 1024)
         .on_upgrade(move |socket| crate::live_api::run(socket, id, key, options)))
 }
 
@@ -2439,6 +2448,11 @@ pub(crate) mod tests {
             ("PUT", "/v1/settings", r#"{"instructions":{}}"#),
             ("PUT", "/v1/api/claude_api/key", r#"{"key":null}"#),
             ("GET", "/v1/api/openai_api/live?delay=low&smart=false", ""),
+            (
+                "POST",
+                "/v1/api/openai_api/dictate",
+                r#"{"audio":"","realtime":true}"#,
+            ),
         ] {
             let (code, reply) = ask(method, path, body).await;
             assert_eq!(code, StatusCode::FORBIDDEN, "{path} {body}");

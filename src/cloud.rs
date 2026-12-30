@@ -57,6 +57,7 @@ pub struct Preferences {
     // None lets an upgraded desktop keep its pre-existing speech preference.
     pub speech: Option<Route>,
     pub openai_batch: bool,
+    pub openai_realtime: bool,
     pub gemini_batch: bool,
     pub smart: bool,
     pub delay: Delay,
@@ -75,6 +76,7 @@ impl Default for Preferences {
         Self {
             speech: None,
             openai_batch: false,
+            openai_realtime: false,
             gemini_batch: false,
             smart: true,
             delay: Delay::default(),
@@ -93,6 +95,7 @@ pub struct Change {
     speech: Option<Route>,
     migrate_speech: Option<Route>,
     openai_batch: Option<bool>,
+    openai_realtime: Option<bool>,
     gemini_batch: Option<bool>,
     smart: Option<bool>,
     delay: Option<Delay>,
@@ -109,6 +112,7 @@ impl Change {
         matches!(self.speech, None | Some(Route::Local))
             && self.migrate_speech.is_none()
             && self.openai_batch.is_none()
+            && self.openai_realtime.is_none()
             && self.gemini_batch.is_none()
             && self.smart.is_none()
             && self.delay.is_none()
@@ -186,8 +190,23 @@ impl Preferences {
         if let Some(v) = change.smart {
             self.smart = v;
         }
+        if change.openai_batch == Some(true) && change.openai_realtime == Some(true) {
+            return Err(ServerError::new(
+                Problem::BadRequest,
+                "Choose either GPT-Transcribe or GPT-Realtime-2.1",
+            ));
+        }
         if let Some(v) = change.openai_batch {
             self.openai_batch = v;
+            if v && change.openai_realtime.is_none() {
+                self.openai_realtime = false;
+            }
+        }
+        if let Some(v) = change.openai_realtime {
+            self.openai_realtime = v;
+            if v && change.openai_batch.is_none() {
+                self.openai_batch = false;
+            }
         }
         if let Some(v) = change.gemini_batch {
             self.gemini_batch = v;
@@ -642,14 +661,73 @@ pub async fn generate(settings: &Settings, id: &str, r: TextRequest) -> Result<G
 #[derive(Deserialize)]
 pub struct Audio {
     audio: String,
+    #[serde(default)]
     smart: bool,
+    #[serde(default)]
+    realtime: Option<bool>,
+    #[serde(default)]
+    keywords: Vec<String>,
+    #[serde(default)]
+    languages: Vec<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+    #[serde(default)]
+    image: Option<String>,
 }
 
-/// The transcript, and for Gemini the tokens it counted: Gemini prices
-/// speech by them. OpenAI prices a recording by its length.
+impl Audio {
+    pub(crate) fn requested_realtime(&self) -> Option<bool> {
+        self.realtime
+    }
+
+    pub(crate) fn drop_image(&mut self) {
+        self.image = None;
+    }
+}
+
+fn openai_transcribe_form(
+    data: Vec<u8>,
+    keywords: &[String],
+    languages: &[String],
+) -> Result<reqwest::multipart::Form> {
+    use reqwest::multipart::{Form, Part};
+    let file = Part::bytes(data)
+        .file_name("audio.wav")
+        .mime_str("audio/wav")
+        .map_err(|_| failed())?;
+    let mut form = Form::new()
+        .text("model", "gpt-transcribe")
+        .part("file", file);
+    for keyword in crate::live_api::clean_keywords(keywords) {
+        form = form.text("keywords[]", keyword);
+    }
+    for language in crate::live_api::clean_languages(languages) {
+        form = form.text("languages[]", language);
+    }
+    Ok(form)
+}
+
+/// The transcript, and for Gemini or OpenAI Realtime the tokens counted.
+/// OpenAI transcription-only models price a recording by its length.
 pub async fn transcribe(settings: &Settings, id: &str, audio: Audio) -> Result<GeneratedText> {
     use base64::Engine;
-    use reqwest::multipart::{Form, Part};
+    if id == OPENAI
+        && audio
+            .realtime
+            .unwrap_or(settings.get().cloud.openai_realtime)
+    {
+        let pcm = crate::recording::pcm16_bytes(&audio.audio)?;
+        let key = key(settings, id).await?;
+        return crate::live_api::dictate_realtime(
+            &key,
+            &pcm,
+            audio.instructions.as_deref(),
+            &audio.languages,
+            audio.image.as_deref(),
+            None,
+        )
+        .await;
+    }
     let wav = crate::recording::wav_base64(&audio.audio)?;
     let key = key(settings, id).await?;
     let http = client()?;
@@ -664,18 +742,11 @@ pub async fn transcribe(settings: &Settings, id: &str, audio: Audio) -> Result<G
                     "GPT-Transcribe accepts up to 25 MB. Use Live for longer recordings.",
                 ));
             }
-            let file = Part::bytes(data)
-                .file_name("audio.wav")
-                .mime_str("audio/wav")
-                .map_err(|_| failed())?;
+            let form = openai_transcribe_form(data, &audio.keywords, &audio.languages)?;
             let v = send(
                 http.post("https://api.openai.com/v1/audio/transcriptions")
                     .bearer_auth(key)
-                    .multipart(
-                        Form::new()
-                            .text("model", "gpt-transcribe")
-                            .part("file", file),
-                    ),
+                    .multipart(form),
             )
             .await?;
             let text = v["text"].as_str().ok_or_else(failed)?;
@@ -1202,5 +1273,101 @@ mod tests {
             false,
         );
         assert_eq!(plain.unwrap(), Reply::Text("Hello".into()));
+    }
+
+    #[test]
+    fn openai_realtime_and_batch_are_mutually_exclusive() {
+        let mut prefs: Preferences = serde_json::from_value(json!({"stored":[OPENAI]})).unwrap();
+        let change = |value| serde_json::from_value::<Change>(value).unwrap();
+        assert!(!change(json!({"openai_realtime": true})).only_local_speech());
+        assert!(prefs
+            .apply(
+                change(json!({"openai_batch": true, "openai_realtime": true})),
+                &[]
+            )
+            .is_err());
+        prefs
+            .apply(change(json!({"openai_realtime": true})), &[])
+            .unwrap();
+        assert!(prefs.openai_realtime && !prefs.openai_batch);
+        prefs
+            .apply(change(json!({"openai_batch": true})), &[])
+            .unwrap();
+        assert!(prefs.openai_batch && !prefs.openai_realtime);
+        prefs
+            .apply(change(json!({"openai_batch": false})), &[])
+            .unwrap();
+        assert!(!prefs.openai_batch && !prefs.openai_realtime);
+    }
+
+    #[tokio::test]
+    async fn gpt_transcribe_multipart_sends_sanitized_keywords_and_languages() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut expected: Option<usize> = None;
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if expected.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        let len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected = Some(pos + 4 + len);
+                    }
+                }
+                if expected.is_some_and(|total| buf.len() >= total) {
+                    break;
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"text\":\"hello\"}")
+                .await;
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let form = openai_transcribe_form(
+            vec![1, 2, 3, 4],
+            &["TalkMate".into(), "Siobhan\n<x>".into(), "talkmate".into()],
+            &["EN".into(), "zh-CN".into(), "bad".into()],
+        )
+        .unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let _ = http
+            .post(format!("http://{addr}/v1/audio/transcriptions"))
+            .multipart(form)
+            .send()
+            .await
+            .unwrap();
+        let raw = server.await.unwrap();
+        assert!(
+            raw.contains("name=\"keywords[]\"\r\n\r\nTalkMate\r\n"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("name=\"keywords[]\"\r\n\r\nSiobhan x\r\n"),
+            "{raw}"
+        );
+        assert_eq!(raw.matches("name=\"keywords[]\"").count(), 2);
+        assert!(raw.contains("name=\"languages[]\"\r\n\r\nen\r\n"), "{raw}");
+        assert!(
+            raw.contains("name=\"languages[]\"\r\n\r\nzh-cn\r\n"),
+            "{raw}"
+        );
+        assert_eq!(raw.matches("name=\"languages[]\"").count(), 2);
     }
 }
