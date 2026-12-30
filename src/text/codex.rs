@@ -40,8 +40,22 @@ enum Known {
 
 #[derive(Debug, Clone)]
 struct Cached {
-    at: Instant,
+    expires: Instant,
     known: Known,
+}
+
+impl Known {
+    fn cached(self) -> Option<Cached> {
+        let lifetime = match self {
+            Self::Ready { .. } => KNOWN_LIFETIME,
+            Self::Unavailable { .. } => RETRY_AFTER,
+            Self::NotInstalled | Self::SignedOut => return None,
+        };
+        Some(Cached {
+            expires: Instant::now() + lifetime,
+            known: self,
+        })
+    }
 }
 
 pub struct Codex {
@@ -77,11 +91,7 @@ impl Codex {
     /// Updates cached readiness from an isolated `/v1/codex/account` action
     /// so status streams refresh without spawning a second Codex process.
     pub async fn note_probe(&self, probe: &Probe) {
-        let known = known_from_probe(probe);
-        *self.known.lock().await = Some(Cached {
-            at: Instant::now(),
-            known,
-        });
+        *self.known.lock().await = known_from_probe(probe).cached();
     }
 
     /// Forgets the cached probe so the next status check asks Codex if needed.
@@ -144,28 +154,15 @@ impl Codex {
         let mut guard = self.known.lock().await;
         // Fast local checks first: no process and no reading of auth files.
         if codex::program().is_none() {
-            let known = Known::NotInstalled;
-            *guard = Some(Cached {
-                at: Instant::now(),
-                known: known.clone(),
-            });
-            return known;
+            *guard = None;
+            return Known::NotInstalled;
         }
         if !codex::has_sign_in(self.settings.home()) {
-            let known = Known::SignedOut;
-            *guard = Some(Cached {
-                at: Instant::now(),
-                known: known.clone(),
-            });
-            return known;
+            *guard = None;
+            return Known::SignedOut;
         }
         if let Some(cached) = guard.as_ref() {
-            let lifetime = match cached.known {
-                Known::Ready { .. } => KNOWN_LIFETIME,
-                Known::Unavailable { .. } => RETRY_AFTER,
-                Known::NotInstalled | Known::SignedOut => Duration::ZERO,
-            };
-            if cached.at.elapsed() < lifetime {
+            if Instant::now() < cached.expires {
                 return cached.known.clone();
             }
         }
@@ -176,10 +173,7 @@ impl Codex {
                 Known::Unavailable { account: None }
             }
         };
-        *guard = Some(Cached {
-            at: Instant::now(),
-            known: known.clone(),
-        });
+        *guard = known.clone().cached();
         known
     }
 
@@ -229,23 +223,8 @@ impl Codex {
         })
         .await
         .unwrap_or_else(|_| Err(codex::timed_out()));
-        if let Err(error) = &reply {
-            let mut guard = self.known.lock().await;
-            match error.problem {
-                Problem::NotInstalled => {
-                    *guard = Some(Cached {
-                        at: Instant::now(),
-                        known: Known::NotInstalled,
-                    });
-                }
-                Problem::NotSignedIn => {
-                    *guard = Some(Cached {
-                        at: Instant::now(),
-                        known: Known::SignedOut,
-                    });
-                }
-                _ => *guard = None,
-            }
+        if reply.is_err() {
+            *self.known.lock().await = None;
         }
         reply
     }

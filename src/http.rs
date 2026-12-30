@@ -1511,7 +1511,7 @@ impl IntoResponse for Failure {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use axum::body::Body;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
@@ -1519,10 +1519,10 @@ mod tests {
     use super::*;
     use crate::config::{Home, Settings};
 
-    const HERE: &str = "127.0.0.1:5000";
-    const ELSEWHERE: &str = "192.168.1.20:5000";
+    pub(crate) const HERE: &str = "127.0.0.1:5000";
+    pub(crate) const ELSEWHERE: &str = "192.168.1.20:5000";
 
-    fn server(dir: &std::path::Path) -> Arc<Server> {
+    pub(crate) fn server(dir: &std::path::Path) -> Arc<Server> {
         Server::new(Arc::new(Settings::open(Home::at(dir)).unwrap()))
     }
 
@@ -1549,7 +1549,7 @@ mod tests {
         router(Arc::clone(server)).oneshot(request).await.unwrap()
     }
 
-    async fn call(
+    pub(crate) async fn call(
         server: &Arc<Server>,
         method: &str,
         path: &str,
@@ -1566,13 +1566,32 @@ mod tests {
         )
     }
 
-    /// Adds a device the way one adds itself: the owner's computer makes a
-    /// code, and the device trades it. Returns the device's id and key.
     /// The secret a pairing link carries for a phone.
     fn link_secret(made: &serde_json::Value) -> String {
         let link = url::Url::parse(made["link"].as_str().unwrap()).unwrap();
         let found = link.query_pairs().find(|(name, _)| name == "code");
         found.unwrap().1.into_owned()
+    }
+
+    #[tokio::test]
+    async fn answering_a_recommendation_keeps_the_saved_cleanup_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path());
+        let choose = r#"{"cleanup_provider":"local","cleanup_model":"s1_mini"}"#;
+        let (code, _) = call(&server, "PUT", "/v1/settings", None, HERE, choose).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(
+            server.new_models(&server.settings.get()),
+            ["minidictate_01"]
+        );
+
+        let answer = r#"{"answered_new_models":["minidictate_01"]}"#;
+        let (code, _) = call(&server, "PUT", "/v1/settings", None, HERE, answer).await;
+        assert_eq!(code, StatusCode::OK);
+        let saved = Settings::open(Home::at(dir.path())).unwrap().get();
+        assert!(server.new_models(&saved).is_empty());
+        assert_eq!(saved.answered_new_models, ["minidictate_01"]);
+        assert_eq!(saved.cleanup.unwrap().model.as_deref(), Some("s1_mini"));
     }
 
     #[tokio::test]
@@ -1634,7 +1653,9 @@ mod tests {
         assert_eq!(ask(secret.into()).await, StatusCode::OK);
     }
 
-    async fn add_device(server: &Arc<Server>, name: &str) -> (String, String) {
+    /// Adds a device the way one adds itself: the owner's computer makes a
+    /// code, and the device trades it. Returns the device's id and key.
+    pub(crate) async fn add_device(server: &Arc<Server>, name: &str) -> (String, String) {
         let (_, made) = call(server, "POST", "/v1/pairing-code", None, HERE, "").await;
         let body = serde_json::json!({ "code": link_secret(&made), "name": name, "kind": "phone" });
         let (status, added) = call(
@@ -1998,20 +2019,21 @@ mod tests {
         assert_eq!(chatgpt["writing_style"], true);
     }
 
+    async fn put_settings(server: &Arc<Server>, body: &str) -> (StatusCode, serde_json::Value) {
+        call(server, "PUT", "/v1/settings", None, HERE, body).await
+    }
+
     #[tokio::test]
     async fn what_is_in_use_is_kept_on_the_server() {
         let dir = tempfile::tempdir().unwrap();
         let server = server(dir.path());
-        let put = |body: &'static str| {
-            let server = Arc::clone(&server);
-            async move { call(&server, "PUT", "/v1/settings", None, HERE, body).await }
-        };
         // The providers have said what they are.
         call(&server, "GET", "/v1/status", None, HERE, "").await;
-        let (_, status) = put("{}").await;
+        let (_, status) = put_settings(&server, "{}").await;
         assert!(status["speech"].is_null() && status["cleanup"].is_null());
 
-        let (_, status) = put(
+        let (_, status) = put_settings(
+            &server,
             r#"{"speech_model":"fluid_speech_pro","cleanup_provider":"local",
                 "cleanup_model":"s1_mini","writing_style":"formal"}"#,
         )
@@ -2029,19 +2051,26 @@ mod tests {
         assert_eq!(reopened.speech_model.as_deref(), Some("fluid_speech_pro"));
         assert_eq!(reopened.writing_style.as_deref(), Some("formal"));
 
-        let (_, status) =
-            put(r#"{"cleanup_provider":"claude_code","cleanup_model":"sonnet"}"#).await;
+        let (_, status) = put_settings(
+            &server,
+            r#"{"cleanup_provider":"claude_code","cleanup_model":"sonnet"}"#,
+        )
+        .await;
         assert_eq!(status["cleanup"]["kind"], "chat");
         // A short name is shown as the exact model it runs.
         assert_eq!(status["cleanup"]["model"], "claude-sonnet-5-5");
         // The model stays while its provider does, and goes with it.
-        let (_, status) = put(r#"{"cleanup_provider":"claude_code"}"#).await;
+        let (_, status) = put_settings(&server, r#"{"cleanup_provider":"claude_code"}"#).await;
         assert_eq!(status["cleanup"]["model"], "claude-sonnet-5-5");
-        let (_, status) = put(r#"{"cleanup_provider":"chatgpt"}"#).await;
+        let (_, status) = put_settings(&server, r#"{"cleanup_provider":"chatgpt"}"#).await;
         assert_ne!(status["cleanup"]["model"], "claude-sonnet-5-5");
-        put(r#"{"cleanup_provider":"claude_code","cleanup_model":"sonnet"}"#).await;
+        put_settings(
+            &server,
+            r#"{"cleanup_provider":"claude_code","cleanup_model":"sonnet"}"#,
+        )
+        .await;
         // Without a chosen model, the provider's own default is named.
-        let (_, status) = put(r#"{"cleanup_model":""}"#).await;
+        let (_, status) = put_settings(&server, r#"{"cleanup_model":""}"#).await;
         assert_eq!(status["cleanup"]["model"], "claude-opus-5-5");
         // The style stays when the cleanup changes.
         assert_eq!(status["writing_style"], "formal");
@@ -2051,15 +2080,15 @@ mod tests {
             r#"{"speech_model":"s1_mini"}"#,
             r#"{"cleanup_provider":"local","cleanup_model":"qwen3_asr"}"#,
         ] {
-            let (status, error) = put(body).await;
+            let (status, error) = put_settings(&server, body).await;
             assert_eq!(status, StatusCode::NOT_FOUND);
             assert_eq!(error["error"]["problem"], "unknown_model");
         }
-        let (status, _) = put(r#"{"cleanup_provider":"nobody"}"#).await;
+        let (status, _) = put_settings(&server, r#"{"cleanup_provider":"nobody"}"#).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
         // A model that is removed is no longer the one in use.
-        put(r#"{"cleanup_provider":""}"#).await;
+        put_settings(&server, r#"{"cleanup_provider":""}"#).await;
         call(
             &server,
             "DELETE",
@@ -2069,7 +2098,7 @@ mod tests {
             "",
         )
         .await;
-        let (_, status) = put("{}").await;
+        let (_, status) = put_settings(&server, "{}").await;
         assert!(status["speech"].is_null() && status["cleanup"].is_null());
     }
 
@@ -2077,18 +2106,17 @@ mod tests {
     async fn the_dictation_languages_are_kept_for_the_clients() {
         let dir = tempfile::tempdir().unwrap();
         let server = server(dir.path());
-        let put = |body: &'static str| {
-            let server = Arc::clone(&server);
-            async move { call(&server, "PUT", "/v1/settings", None, HERE, body).await }
-        };
         // English, as the app starts.
-        let (_, status) = put("{}").await;
+        let (_, status) = put_settings(&server, "{}").await;
         assert_eq!(status["dictation_languages"], serde_json::json!(["en"]));
         assert_eq!(status["auto_detect_language"], false);
 
         // The picks stay while the model finds the language.
-        let (_, status) =
-            put(r#"{"dictation_languages":["fr","yue","fr"],"auto_detect_language":true}"#).await;
+        let (_, status) = put_settings(
+            &server,
+            r#"{"dictation_languages":["fr","yue","fr"],"auto_detect_language":true}"#,
+        )
+        .await;
         assert_eq!(
             status["dictation_languages"],
             serde_json::json!(["fr", "yue"])
@@ -2101,7 +2129,7 @@ mod tests {
             r#"{"dictation_languages":[]}"#,
             r#"{"dictation_languages":["English"]}"#,
         ] {
-            let (status, error) = put(body).await;
+            let (status, error) = put_settings(&server, body).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(error["error"]["problem"], "bad_request");
         }
@@ -2112,12 +2140,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let server = server(dir.path());
         let (_, device_key) = add_device(&server, "Alex's Mac").await;
-        let put = |body: &'static str| {
-            let server = Arc::clone(&server);
-            async move { call(&server, "PUT", "/v1/settings", None, HERE, body).await }
-        };
         // On by default, with the app's own styles and no places yet.
-        let (_, status) = put("{}").await;
+        let (_, status) = put_settings(&server, "{}").await;
         assert_eq!(status["automatic_styling"], true);
         assert!(status["category_styles"]["email"].is_null());
         assert_eq!(status["places"], serde_json::json!([]));
@@ -2133,7 +2157,8 @@ mod tests {
         let url = r#"{"id":"site:mail.google.com/mail/u/0","name":"Gmail","guess":"email"}"#;
         assert_eq!(note(url).await.0, StatusCode::BAD_REQUEST);
 
-        let (_, status) = put(
+        let (_, status) = put_settings(
+            &server,
             r#"{"automatic_styling":false,"category_styles":{"email":"semi_formal"},
                 "writing_style":"formal",
                 "place":{"id":"site:yourcompany.slack.com","category":"personal_chat"}}"#,
@@ -2176,7 +2201,11 @@ mod tests {
             .chosen_places
             .is_empty());
         // A place never dictated in has nothing to choose.
-        let (code, _) = put(r#"{"place":{"id":"app:mail.exe","category":"email"}}"#).await;
+        let (code, _) = put_settings(
+            &server,
+            r#"{"place":{"id":"app:mail.exe","category":"email"}}"#,
+        )
+        .await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
     }
 

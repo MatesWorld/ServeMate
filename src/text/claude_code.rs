@@ -470,11 +470,6 @@ impl ClaudeCode {
         }
     }
 
-    /// The newest trusted list of Claude Code's models.
-    fn list(&self) -> Listed {
-        manifest::provider(ID)
-    }
-
     /// What Claude Code last said it offers; nothing until it has.
     fn reported(&self) -> Vec<Reported> {
         let report = self.report.read().unwrap_or_else(|p| p.into_inner());
@@ -485,7 +480,7 @@ impl ClaudeCode {
 
     /// The models to offer now, each as exactly what would run.
     fn models(&self) -> Vec<ListedModel> {
-        offered(&self.list(), &self.reported())
+        offered(&manifest::provider(ID), &self.reported())
     }
 
     /// The models to offer, and each of `used` that Claude Code now lists
@@ -506,7 +501,7 @@ impl ClaudeCode {
     /// exact model it stands for. Normal speed then outlasts a short name
     /// moving to a newer model, and does not follow a switch to another model.
     fn speed_names(&self, chosen: Option<&str>) -> [String; 2] {
-        let list = self.list();
+        let list = manifest::provider(ID);
         let name = exact(chosen.unwrap_or(list.default_name()));
         [name.to_string(), resolve(&list, &self.reported(), name)]
     }
@@ -526,7 +521,7 @@ impl ClaudeCode {
 
     /// The exact model a request runs: the one `chosen`, else the default.
     pub fn exact_model(&self, chosen: Option<&str>) -> String {
-        let list = self.list();
+        let list = manifest::provider(ID);
         resolve(
             &list,
             &self.reported(),
@@ -608,10 +603,6 @@ impl ClaudeCode {
     /// asked: the status must then be asked for again.
     pub fn learned(&self) -> bool {
         self.learned.swap(false, Ordering::Relaxed)
-    }
-
-    fn default_model(&self) -> String {
-        self.exact_model(self.settings.get().claude_model.as_deref())
     }
 
     /// Asks Claude Code for one short answer from each model that only some
@@ -730,7 +721,7 @@ impl ClaudeCode {
         }
         let plan = self.plan();
         let settings = self.settings.get();
-        let chosen = self.default_model();
+        let chosen = self.exact_model(settings.claude_model.as_deref());
         let used = self.exact_model(saved_model(&settings));
         let models = self.models_and(&[&chosen, &used]);
         let (problem, action, account) = match auth {
@@ -948,7 +939,7 @@ impl ClaudeCode {
     }
 
     /// Whether Claude Code is installed and signed in, asked of the program
-    /// itself and remembered for a minute.
+    /// itself and remembered for `AUTH_LIFETIME`.
     async fn auth(&self) -> Auth {
         let mut cached = self.auth.lock().await;
         if let Some((at, auth)) = cached.as_ref() {
@@ -1194,19 +1185,7 @@ impl ClaudeCode {
         if purpose.result {
             arguments.extend(["--json-schema", &schema]);
         }
-        arguments.extend([
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--setting-sources",
-            "",
-            "--no-session-persistence",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-        ]);
+        arguments.extend_from_slice(STREAM_ARGS);
         let binary = file_stamp(&program);
         let mut command = command(&program, &arguments);
         if purpose.result {
@@ -1331,27 +1310,28 @@ pub(crate) fn program() -> Option<PathBuf> {
     super::install::find_in_dirs(&super::install::search_dirs(extra), names)
 }
 
+const STREAM_ARGS: &[&str] = &[
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--setting-sources",
+    "",
+    "--no-session-persistence",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+];
+
 /// Asks a Claude Code started for nothing else which models it offers the
 /// signed-in account. It is sent no prompt, so no model answers.
 async fn list_models(program: &std::path::Path, folder: &std::path::Path) -> Option<Vec<Reported>> {
     std::fs::create_dir_all(folder).ok()?;
-    let arguments = [
-        "-p",
-        "--tools",
-        "",
-        "--strict-mcp-config",
-        "--setting-sources",
-        "",
-        "--no-session-persistence",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-    ];
     // Claude Code may ask Claude here: only then does it also name the
     // models it lists as older, which the account can still choose.
-    let mut child = command(program, &arguments)
+    let mut child = command(program, &["-p"])
+        .args(STREAM_ARGS)
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1589,17 +1569,18 @@ pub(crate) mod tests {
         let settings = Arc::new(Settings::open(crate::config::Home::at(dir.path())).unwrap());
         let claude = Arc::new(ClaudeCode::new(Arc::clone(&settings)));
         const FABLE: &str = "claude-fable-5-2";
-        let offered = |claude: &ClaudeCode| {
-            let (models, plan) = (claude.models(), claude.plan());
-            models
-                .iter()
-                .filter(|m| !m.plan_check || plan.includes.get(&m.id) == Some(&true))
-                .map(|m| (m.id.clone(), m.fast && plan.fast()))
-                .collect::<Vec<_>>()
-        };
-        assert!(offered(&claude)
-            .iter()
-            .all(|(id, fast)| id != FABLE && !fast));
+        let state = dir.path().join("signed-in");
+        std::fs::write(&state, "").unwrap();
+        claude.set_test_program(Some(write_fake_cli(
+            dir.path(),
+            &state,
+            &dir.path().join("logout"),
+        )));
+        let status = claude.status().await;
+        assert!(status.ready);
+        assert!(!status.models.iter().any(|m| m.id == FABLE));
+        assert!(!status.fast_allowed);
+        assert!(!status.fast_refused);
 
         claude.change_plan(|plan| {
             plan.includes.insert(FABLE.into(), true);
@@ -1617,8 +1598,14 @@ pub(crate) mod tests {
             fast: Some(true),
         };
         claude.learn(&fast, &allowed);
-        assert!(offered(&claude).contains(&(FABLE.into(), true)));
-        assert!(offered(&claude).contains(&("claude-haiku-5-5".into(), false)));
+        let status = claude.status().await;
+        assert!(status.fast_allowed);
+        assert!(!status.fast_refused);
+        assert!(status.models.iter().any(|m| m.id == FABLE && m.fast));
+        assert!(status
+            .models
+            .iter()
+            .any(|m| m.id == "claude-haiku-5-5" && !m.fast));
         assert!(claude.learned());
 
         // Claude refused Fast, and billed Fable to the usage credits.
@@ -1638,9 +1625,10 @@ pub(crate) mod tests {
             ..fast
         };
         claude.learn(&fable, &billed);
-        assert!(offered(&claude)
-            .iter()
-            .all(|(id, fast)| id != FABLE && !fast));
+        let status = claude.status().await;
+        assert!(!status.models.iter().any(|m| m.id == FABLE));
+        assert!(!status.fast_allowed);
+        assert!(status.fast_refused);
         // It is kept for the next start.
         assert_eq!(ClaudeCode::new(settings).plan(), claude.plan());
     }
@@ -2320,7 +2308,9 @@ pub(crate) mod tests {
             ended.wait_for(|done| *done == Some(false)),
         )
         .await;
-        assert!(stopped.is_ok());
+        stopped
+            .expect("sign-in did not stop in time")
+            .expect("sign-in ended without reporting that it stopped");
 
         // User settings stay untouched.
         let config = settings.get();

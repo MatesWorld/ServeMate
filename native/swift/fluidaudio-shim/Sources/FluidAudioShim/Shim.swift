@@ -347,6 +347,16 @@ public func tm_asr_cancel() {
     ShimState.shared.cancelAll()
 }
 
+@_cdecl("tm_asr_keep_warm")
+public func tm_asr_keep_warm(_ folder: UnsafePointer<CChar>?) {
+    guard let folder, ShimState.shared.callLock.try() else { return }
+    defer { ShimState.shared.callLock.unlock() }
+    let directory = URL(fileURLWithPath: String(cString: folder), isDirectory: true)
+    let _: Result<Void, Error> = blockingCall {
+        try await ShimState.shared.runtime.keepWarm(directory: directory)
+    }
+}
+
 @_cdecl("tm_asr_unload")
 public func tm_asr_unload() {
     ShimState.shared.callLock.lock()

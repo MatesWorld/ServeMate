@@ -245,8 +245,10 @@ async fn call(server: &Arc<Server>, local: bool, params: &Value) -> Value {
         other => Err(format!("no tool is named {other:?}")),
     };
     // A tool may have changed what the clients that follow the status show.
-    server.ask_providers().await;
-    server.changes.tell();
+    if name != "get_status" {
+        server.ask_providers().await;
+        server.changes.tell();
+    }
     match outcome {
         Ok(value) => json!({
             "content": [{ "type": "text", "text": value.to_string() }],
@@ -263,7 +265,7 @@ async fn status(server: &Arc<Server>) -> Value {
     let config = server.settings.get();
     json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "text_providers": server.text.statuses().await,
+        "text_providers": server.ask_providers().await,
         "models": server.library.statuses(),
         "speech_model": config.speech_model,
         "cleanup": config.cleanup,
@@ -321,6 +323,17 @@ mod tests {
         let status: Value =
             serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(status["connect"]["on_network"], false);
+        let changes = server.changes.follow();
+        let again = ask(&server, local, call_tool("get_status", json!({}))).await;
+        assert_eq!(again, reply);
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(
+            server
+                .text
+                .status_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
         assert_eq!(
             status["models"].as_array().unwrap().len(),
             crate::models::catalogue().offered().count()

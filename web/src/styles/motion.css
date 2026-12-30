@@ -75,24 +75,6 @@
   }
 }
 
-/* Hover labels wait a moment before they show, unless the pointer just left
-   another one: then the next shows at once. Tips fade out as they close. */
-.tip {
-  animation: motion-fade-in 120ms ease-out 300ms backwards;
-  transition: opacity 80ms var(--ease-in);
-}
-.tip.tip-warm {
-  animation: none;
-}
-.tip[data-ending-style] {
-  opacity: 0;
-}
-@media (prefers-reduced-motion: reduce) {
-  .tip {
-    transition: none;
-  }
-}
-
 /* A leaving copy is a still picture: nothing in it moves or reacts, apart
    from the exit animations below. */
 [data-leaving] {

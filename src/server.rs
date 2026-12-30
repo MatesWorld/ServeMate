@@ -52,7 +52,7 @@ pub struct Server {
     pub devices: Devices,
     /// The apps that use the server, each with its section on the settings
     /// page (see `apps.rs`).
-    pub apps: Apps,
+    pub apps: Arc<Apps>,
     /// Told whenever something a client shows may have changed.
     pub changes: Changes,
     /// The apps and websites dictated in since the server started.
@@ -84,7 +84,7 @@ impl Server {
             text: TextProviders::new(Arc::clone(&settings), Arc::clone(&library), changes.clone()),
             speech: Arc::new(Speech::new(Arc::clone(&library))),
             devices: Devices::open(settings.home(), changes.clone()),
-            apps: Apps::open(settings.home(), changes.clone()),
+            apps: Arc::new(Apps::open(settings.home(), changes.clone())),
             port: AtomicU16::new(settings.get().port),
             library,
             settings,
@@ -378,11 +378,6 @@ impl Server {
         });
     }
 
-    /// Whether `id` is the speech model or the cleanup model in use.
-    fn uses_model(&self, id: &str) -> bool {
-        uses(&self.settings.get(), id)
-    }
-
     /// Makes the speech side let go of a model. A decode holds the speech
     /// model; this waits for it off the request threads.
     async fn release_speech(&self, id: &str) -> Result<(), ServerError> {
@@ -403,17 +398,20 @@ impl Server {
         self.release_speech(id).await?;
         let library = Arc::clone(&self.library);
         let settings = Arc::clone(&self.settings);
+        let apps = Arc::clone(&self.apps);
         let model = id.to_string();
         self.text
             .local
             .unloaded(id, move || {
-                // No choice of the model comes between the check and the
-                // removal: the settings are held meanwhile.
+                // Both choices can change while waiting for inference.
+                // Hold them through removal, including the final check.
                 settings.hold(|config| {
-                    if in_use(config, &library, &model) {
-                        return Ok(false);
-                    }
-                    library.remove(&model).map(|()| true)
+                    apps.with_model_usage(&model, |used| {
+                        if used || in_use(config, &library, &model) {
+                            return Ok(false);
+                        }
+                        library.remove(&model).map(|()| true)
+                    })
                 })
             })
             .await?
@@ -430,7 +428,7 @@ impl Server {
             .await??;
         // A model that is gone is no longer the one in use.
         let cleans = |choice: &CleanupChoice| cleans_with(choice, id);
-        if self.uses_model(id) {
+        if uses(&self.settings.get(), id) {
             self.settings
                 .update(|config| {
                     config.speech_model.take_if(|model| model.as_str() == id);
@@ -955,21 +953,44 @@ mod tests {
         assert_eq!(chose(chatgpt::ID, "gpt-5-mini"), "gpt-5-mini");
     }
 
-    /// Whoever cleans with S1-mini is asked once about MiniDictate 01, the
-    /// newer model, and keeps S1-mini meanwhile.
-    #[test]
-    fn an_s1_mini_user_is_asked_about_minidictate_01() {
+    #[tokio::test]
+    async fn an_app_can_choose_a_model_while_removal_waits_for_the_worker() {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::new(Arc::new(Settings::open(Home::at(dir.path())).unwrap()));
-        let mut config = server.settings.get();
-        config.cleanup = Some(CleanupChoice {
-            provider: local::ID.into(),
-            model: Some("s1_mini".into()),
-        });
-        assert_eq!(server.new_models(&config), ["minidictate_01"]);
-        config.answered_new_models = vec!["minidictate_01".into()];
-        assert!(server.new_models(&config).is_empty());
-        assert_eq!(config.cleanup.unwrap().model.as_deref(), Some("s1_mini"));
+        let file = dir.path().join("models/s1-mini-q4_k_m.gguf");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"installed").unwrap();
+        let known = |id: &str, kind| server.library.model(id, kind).is_ok();
+        let declaration = serde_json::from_value(serde_json::json!({
+            "name":"Notes", "controls":[{"kind":"model","models":"text","key":"writer","label":"Writer"}]
+        })).unwrap();
+        server.apps.declare("notes", declaration, &known).unwrap();
+
+        // Queue work ahead of the deletion and poll past its initial check.
+        let (release, wait) = std::sync::mpsc::channel();
+        let mut busy = std::pin::pin!(server
+            .text
+            .local
+            .unloaded("s1_mini", move || wait.recv().unwrap()));
+        assert!(futures_util::poll!(&mut busy).is_pending());
+        let mut remove = std::pin::pin!(server.remove_unused_model("s1_mini"));
+        assert!(futures_util::poll!(&mut remove).is_pending());
+        server
+            .apps
+            .change(
+                "notes",
+                [("writer".into(), "s1_mini".into())].into(),
+                &known,
+            )
+            .unwrap();
+        release.send(()).unwrap();
+        busy.await.unwrap();
+        assert!(!remove.await.unwrap());
+        assert!(file.is_file());
+
+        server.apps.remove("notes").unwrap();
+        assert!(server.remove_unused_model("s1_mini").await.unwrap());
+        assert!(!file.exists());
     }
 
     #[tokio::test]
@@ -994,6 +1015,7 @@ mod tests {
         let mut signed_in = server.text.chatgpt.status().await;
         signed_in.ready = true;
         *server.providers.lock().unwrap() = Some(vec![signed_in]);
+        *server.providers_asked.lock().unwrap() = Some(Instant::now());
         let mut changes = server.changes.follow();
 
         let request = TextRequest {

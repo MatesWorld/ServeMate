@@ -366,7 +366,7 @@ let cancelPendingReveal: (() => void) | undefined;
 /**
  * Scrolls the Settings row titled `label` into view and flashes it so the
  * eye finds it. Rows mark themselves with
- * `data-setting-row` (see SettingContainer). Call it as the row's category
+ * `data-setting-row`. Call it as the row's category
  * opens: it waits a moment for the row to render.
  */
 export function revealSettingRow(container: HTMLElement | null, label: string) {

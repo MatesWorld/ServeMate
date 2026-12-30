@@ -3,19 +3,11 @@
 //! status stream (`GET /v1/events`) and the server's door (`network.rs`)
 //! follow it.
 
-use std::sync::Arc;
-
 use tokio::sync::watch;
 
 /// One per server, shared by its parts. A copy tells the same followers.
-#[derive(Clone)]
-pub struct Changes(Arc<watch::Sender<()>>);
-
-impl Default for Changes {
-    fn default() -> Self {
-        Self(Arc::new(watch::channel(()).0))
-    }
-}
+#[derive(Clone, Default)]
+pub struct Changes(watch::Sender<()>);
 
 impl Changes {
     /// Says that something changed. It names nothing: a follower looks again.

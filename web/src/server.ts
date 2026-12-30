@@ -254,8 +254,6 @@ export async function run<Reply>(
 
 type Shown = {
   status: Status | null;
-  /** Whether the server answers. */
-  running: boolean;
   /** The downloads this page asked for: each is put in use once it is
       there. */
   wanted: ReadonlyMap<string, { asked: number; seen: boolean }>;
@@ -263,7 +261,6 @@ type Shown = {
 
 let shown: Shown = {
   status: null,
-  running: false,
   wanted: new Map(),
 };
 const listeners = new Set<() => void>();
@@ -322,7 +319,7 @@ export function show(status: Status) {
   }
   // Something cleans up again: a later "off" is a new choice.
   if (status.cleanup) kept.set(NO_CLEANUP, null);
-  set({ status, running: true, wanted });
+  set({ status, wanted });
   for (const model of ready) void use(model);
 }
 
@@ -333,7 +330,6 @@ export function follow() {
   events.addEventListener("status", (event) =>
     show(JSON.parse((event as MessageEvent<string>).data) as Status),
   );
-  events.addEventListener("error", () => set({ running: false }));
 }
 
 // What the owner changes ------------------------------------------------------
@@ -513,11 +509,6 @@ export async function changeApp(app: App, values: Record<string, unknown>) {
 export async function pickForApp(app: App, key: string, model: Model) {
   if (!(await changeApp(app, { [key]: model.id }))) return;
   if (!model.installed && model.downloading == null) await download(model);
-}
-
-/** Removes an app and its values from the server. */
-export function removeApp(app: App) {
-  return run(() => api("DELETE", `/v1/apps/${app.id}`));
 }
 
 /** Downloads a model to this computer, without putting it in use. */

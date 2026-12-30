@@ -1319,7 +1319,7 @@ mod tests {
                 "id": "thinking",
                 "category": "thought_level",
                 "type": "select",
-                "currentValue": "high",
+                "currentValue": "low",
                 "options": [
                     { "value": "low", "name": "Low" },
                     { "value": "high", "name": "High" },
@@ -1334,13 +1334,16 @@ mod tests {
         assert_eq!(offer.default_model.as_deref(), Some("gemini-3-flash"));
         assert!(offer.thinking);
         assert_eq!(
-            thinking_choice(options, Effort::Low),
-            Some(("thinking".into(), "low".into()))
+            thinking_choice(options, Effort::High),
+            Some(("thinking".into(), "high".into()))
         );
         // Already so: nothing to change.
-        assert_eq!(thinking_choice(options, Effort::High), None);
+        assert_eq!(thinking_choice(options, Effort::Low), None);
         // The most it offers stands in for more.
-        assert_eq!(thinking_choice(options, Effort::Max), None);
+        assert_eq!(
+            thinking_choice(options, Effort::Max),
+            Some(("thinking".into(), "high".into()))
+        );
         // A level it does not offer is left to it.
         assert_eq!(thinking_choice(options, Effort::Medium), None);
     }
