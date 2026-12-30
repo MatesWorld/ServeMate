@@ -10,8 +10,7 @@ pub struct Recording {
     pub instructions: String,
 }
 
-pub fn wav_base64(audio: &str) -> Result<String, ServerError> {
-    let failed = || ServerError::upstream("Could not encode the recording");
+pub fn pcm16_bytes(audio: &str) -> Result<Vec<u8>, ServerError> {
     let invalid = || {
         ServerError::new(
             Problem::BadRequest,
@@ -23,6 +22,13 @@ pub fn wav_base64(audio: &str) -> Result<String, ServerError> {
     if raw.is_empty() || raw.len() % 2 != 0 || raw.len() > 20 * 60 * 16000 * 2 {
         return Err(invalid());
     }
+    Ok(raw)
+}
+
+pub fn wav_base64(audio: &str) -> Result<String, ServerError> {
+    let failed = || ServerError::upstream("Could not encode the recording");
+    let raw = pcm16_bytes(audio)?;
+    let encoding = base64::engine::general_purpose::STANDARD;
     let mut wav = std::io::Cursor::new(Vec::with_capacity(44 + raw.len()));
     let spec = hound::WavSpec {
         channels: 1,

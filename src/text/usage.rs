@@ -137,6 +137,32 @@ impl TokenUsage {
             ..usage
         })
     }
+
+    /// One OpenAI Realtime response (`response.done`'s `response` object).
+    /// Uncached audio tokens go in `audio_input_tokens`, while text, image
+    /// and cached tokens stay in `input_tokens` so nothing is counted twice.
+    pub fn openai_realtime(response: &Value) -> Option<Self> {
+        let u = &response["usage"];
+        let total_input = u["input_tokens"].as_u64()?;
+        let output = u["output_tokens"].as_u64()?;
+        let details = &u["input_token_details"];
+        let audio_total = details["audio_tokens"].as_u64()?;
+        if audio_total == 0 {
+            return None;
+        }
+        let cached_total = details["cached_tokens"].as_u64().unwrap_or_default();
+        let cached_audio = details["cached_tokens_details"]["audio_tokens"]
+            .as_u64()
+            .unwrap_or_default()
+            .min(audio_total)
+            .min(cached_total);
+        let uncached_audio = audio_total.saturating_sub(cached_audio);
+        let non_audio_input = total_input.saturating_sub(uncached_audio);
+        Self::counts(non_audio_input, Some(cached_total), output).map(|usage| Self {
+            audio_input_tokens: uncached_audio,
+            ..usage
+        })
+    }
 }
 
 /// The audio tokens in a list of counts by modality, when it has any.
@@ -206,6 +232,40 @@ mod tests {
             TokenUsage::gemini_speech(
                 &json!({"usage":{"total_input_tokens":1520,"total_output_tokens":5}})
             ),
+            None
+        );
+        assert_eq!(
+            TokenUsage::openai_realtime(&json!({
+                "usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 40,
+                    "input_token_details": {
+                        "audio_tokens": 300,
+                        "text_tokens": 500,
+                        "image_tokens": 200,
+                        "cached_tokens": 150,
+                        "cached_tokens_details": {
+                            "audio_tokens": 50,
+                            "text_tokens": 100
+                        }
+                    }
+                }
+            })),
+            Some(TokenUsage {
+                input_tokens: 750,
+                cached_input_tokens: 150,
+                output_tokens: 40,
+                audio_input_tokens: 250,
+            })
+        );
+        assert_eq!(
+            TokenUsage::openai_realtime(&json!({
+                "usage": {
+                    "input_tokens": 400,
+                    "output_tokens": 25,
+                    "input_token_details": { "audio_tokens": 0, "text_tokens": 400 }
+                }
+            })),
             None
         );
         assert_eq!(

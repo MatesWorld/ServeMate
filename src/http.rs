@@ -831,7 +831,7 @@ async fn live_api(
     }
     let key = cloud::key(&server.settings, &id).await?;
     Ok(ws
-        .max_message_size(65536)
+        .max_message_size(4 * 1024 * 1024)
         .on_upgrade(move |socket| crate::live_api::run(socket, id, key, options)))
 }
 
