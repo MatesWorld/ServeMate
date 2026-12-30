@@ -188,6 +188,18 @@ fn transcription_config(delay: Delay, keywords: &[String], languages: &[String])
     transcription
 }
 
+fn apply_language_hints(instructions: &str, languages: &[String]) -> String {
+    let codes = clean_languages(languages);
+    if codes.is_empty() || instructions.contains("Expected spoken language") {
+        return instructions.to_string();
+    }
+    let list = serde_json::to_string(&codes).expect("strings serialize");
+    format!(
+        "{instructions} Expected spoken language(s) (ISO codes): {list}. \
+         Transcribe in the spoken language without translating."
+    )
+}
+
 fn setup(openai: bool, options: &Options, start: &StartConfig) -> Value {
     if openai && options.realtime {
         let mut input = json!({
@@ -198,11 +210,12 @@ fn setup(openai: bool, options: &Options, start: &StartConfig) -> Value {
             input["transcription"] =
                 transcription_config(options.delay, &start.keywords, &start.languages);
         }
-        let instructions = start
+        let base_instructions = start
             .instructions
             .as_deref()
             .filter(|text| !text.trim().is_empty())
             .unwrap_or(FALLBACK_REALTIME_INSTRUCTIONS);
+        let instructions = apply_language_hints(base_instructions, &start.languages);
         json!({
             "type": "session.update",
             "session": {
@@ -553,8 +566,12 @@ async fn stream_to(
                             let final_instructions = end
                                 .instructions
                                 .as_deref()
-                                .filter(|text| !text.trim().is_empty());
-                            let create = response_create_event(final_instructions, start.effort.as_deref());
+                                .filter(|text| !text.trim().is_empty())
+                                .map(|text| apply_language_hints(text, &start.languages));
+                            let create = response_create_event(
+                                final_instructions.as_deref(),
+                                start.effort.as_deref(),
+                            );
                             remote.send(Message::text(create.to_string())).await.map_err(failed)?;
                         } else if openai {
                             remote.send(Message::text(json!({"type":"input_audio_buffer.commit"}).to_string())).await.map_err(failed)?;
@@ -610,6 +627,7 @@ pub(crate) async fn dictate_realtime(
     key: &str,
     pcm16_16k: &[u8],
     instructions: Option<&str>,
+    languages: &[String],
     image: Option<&str>,
     effort: Option<&str>,
 ) -> Result<GeneratedText, ServerError> {
@@ -618,6 +636,7 @@ pub(crate) async fn dictate_realtime(
         key,
         pcm16_16k,
         instructions,
+        languages,
         image,
         effort,
     )
@@ -629,6 +648,7 @@ async fn dictate_realtime_at(
     key: &str,
     pcm16_16k: &[u8],
     instructions: Option<&str>,
+    languages: &[String],
     image: Option<&str>,
     effort: Option<&str>,
 ) -> Result<GeneratedText, ServerError> {
@@ -645,6 +665,7 @@ async fn dictate_realtime_at(
         };
         let start = StartConfig {
             instructions: instructions.map(str::to_owned),
+            languages: languages.to_vec(),
             effort: effort.map(str::to_owned),
             ..Default::default()
         };
@@ -875,11 +896,39 @@ mod tests {
         );
         assert_eq!(
             with_preview["session"]["instructions"],
-            "Custom dictation rules"
+            "Custom dictation rules Expected spoken language(s) (ISO codes): [\"en\"]. Transcribe in the spoken language without translating."
         );
         assert_eq!(
             with_preview["session"]["audio"]["input"]["transcription"]["keywords"],
             json!(["Priyanka"])
+        );
+
+        // Even with preview off, language hints still reach the final Realtime session prompt.
+        let with_languages_no_preview = setup(
+            true,
+            &opts,
+            &StartConfig {
+                languages: vec!["YUE".into(), "en".into()],
+                instructions: Some("Custom dictation rules".into()),
+                preview: false,
+                ..Default::default()
+            },
+        );
+        assert!(with_languages_no_preview["session"]["audio"]["input"]
+            .get("transcription")
+            .is_none());
+        assert_eq!(
+            with_languages_no_preview["session"]["instructions"],
+            "Custom dictation rules Expected spoken language(s) (ISO codes): [\"yue\",\"en\"]. Transcribe in the spoken language without translating."
+        );
+        // Existing language guidance is not duplicated.
+        let already_hinted = apply_language_hints(
+            "Clean up. Expected spoken language(s) (ISO codes): [\"en\"].",
+            &["en".into()],
+        );
+        assert_eq!(
+            already_hinted,
+            "Clean up. Expected spoken language(s) (ISO codes): [\"en\"]."
         );
     }
 
@@ -1033,7 +1082,7 @@ mod tests {
                         assert_eq!(ev["response"]["output_modalities"], json!(["text"]));
                         assert_eq!(
                             ev["response"]["instructions"],
-                            "Final instructions with screen context"
+                            "Final instructions with screen context Expected spoken language(s) (ISO codes): [\"en\"]. Transcribe in the spoken language without translating."
                         );
                         saw_create = true;
                         break;
@@ -1169,6 +1218,7 @@ mod tests {
             "sk-test",
             &[],
             Some("Clean it"),
+            &[],
             Some("data:image/png;base64,AAAA"),
             None,
         )
@@ -1187,6 +1237,10 @@ mod tests {
             let setup: Value =
                 serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
             assert_eq!(setup["session"]["output_modalities"], json!(["text"]));
+            assert_eq!(
+                setup["session"]["instructions"],
+                "Clean it Expected spoken language(s) (ISO codes): [\"yue\",\"en\"]. Transcribe in the spoken language without translating."
+            );
             ws.send(Message::text(
                 json!({"type": "session.updated"}).to_string(),
             ))
@@ -1229,6 +1283,7 @@ mod tests {
             "sk-test",
             &pcm,
             Some("Clean it"),
+            &["YUE".into(), "en".into()],
             Some("data:image/png;base64,AAAA"),
             None,
         )

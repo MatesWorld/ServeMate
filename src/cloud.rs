@@ -722,6 +722,7 @@ pub async fn transcribe(settings: &Settings, id: &str, audio: Audio) -> Result<G
             &key,
             &pcm,
             audio.instructions.as_deref(),
+            &audio.languages,
             audio.image.as_deref(),
             None,
         )
