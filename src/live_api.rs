@@ -340,6 +340,12 @@ impl Transcript {
         smart: bool,
         ended: bool,
     ) -> Result<Option<bool>, ServerError> {
+        // Optional live-caption preview errors in Realtime mode carry an
+        // `error` object; ignore them before the generic error check so the
+        // main `gpt-realtime-2.1` turn still finishes.
+        if openai && realtime && v["type"] == "conversation.item.input_audio_transcription.failed" {
+            return Ok(None);
+        }
         if v.get("error").is_some() || v["type"] == "error" {
             return Err(failed(()));
         }
@@ -517,12 +523,17 @@ async fn stream_to(
                         };
                         ended = true;
                         deadline = Instant::now() + Duration::from_secs(if realtime { 60 } else { 45 });
+                        if openai && sent_pcm24_bytes == 0 {
+                            let result = json!({"text": "", "done": true});
+                            local.send(Local::Text(result.to_string().into())).await.map_err(failed)?;
+                            return Ok(());
+                        }
+                        if openai && sent_pcm24_bytes < REALTIME_MIN_PCM24_BYTES {
+                            let pad = vec![0u8; REALTIME_MIN_PCM24_BYTES - sent_pcm24_bytes];
+                            let event = json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(pad)});
+                            remote.send(Message::text(event.to_string())).await.map_err(failed)?;
+                        }
                         if realtime {
-                            if sent_pcm24_bytes > 0 && sent_pcm24_bytes < REALTIME_MIN_PCM24_BYTES {
-                                let pad = vec![0u8; REALTIME_MIN_PCM24_BYTES - sent_pcm24_bytes];
-                                let event = json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(pad)});
-                                remote.send(Message::text(event.to_string())).await.map_err(failed)?;
-                            }
                             if !image_sent {
                                 if let Some(image) = end.image.as_deref().filter(|url| valid_image_url(url)) {
                                     remote.send(Message::text(image_item_event(image).to_string())).await.map_err(failed)?;
@@ -612,6 +623,9 @@ async fn dictate_realtime_at(
     image: Option<&str>,
     effort: Option<&str>,
 ) -> Result<GeneratedText, ServerError> {
+    if pcm16_16k.len() < 2 {
+        return Ok(GeneratedText::text(String::new(), None));
+    }
     timeout(Duration::from_secs(120), async {
         let mut remote = connect_upstream(url, true, key).await?;
         let options = Options {
@@ -1110,15 +1124,48 @@ mod tests {
                 "text": "Ask Siobhan.",
                 "done": true,
                 "usage": {
-                    "input_tokens": 600,
+                    "input_tokens": 350,
                     "cached_input_tokens": 0,
                     "output_tokens": 10,
-                    "audio_input_tokens": 300
+                    "audio_input_tokens": 300,
+                    "image_input_tokens": 250
                 }
             })
         );
         upstream.await.unwrap();
         server.abort();
+    }
+
+    #[test]
+    fn realtime_ignores_optional_preview_failure_with_error_object() {
+        let mut t = Transcript::default();
+        let preview_failed = json!({
+            "type": "conversation.item.input_audio_transcription.failed",
+            "error": {"type": "invalid_request_error", "message": "preview glitch"}
+        });
+        assert_eq!(
+            t.update(&preview_failed, true, true, false, false).unwrap(),
+            None
+        );
+        // The same event remains fatal in transcription-only mode.
+        assert!(t
+            .update(&preview_failed, true, false, false, false)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn empty_realtime_audio_returns_empty_without_committing() {
+        let result = dictate_realtime_at(
+            "ws://127.0.0.1:1/unreachable",
+            "sk-test",
+            &[],
+            Some("Clean it"),
+            Some("data:image/png;base64,AAAA"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(serde_json::to_value(result).unwrap(), json!({"text": ""}));
     }
 
     #[tokio::test]

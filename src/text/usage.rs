@@ -45,6 +45,14 @@ pub struct TokenUsage {
     /// speech by tokens. Not part of `input_tokens`.
     #[serde(skip_serializing_if = "is_zero")]
     audio_input_tokens: u64,
+    /// Uncached image tokens (such as an active-window picture), where the
+    /// provider prices images separately from text. Not part of `input_tokens`.
+    #[serde(skip_serializing_if = "is_zero")]
+    image_input_tokens: u64,
+    /// Cached image tokens, billed at the cached-image rate. Not part of
+    /// `input_tokens` or `cached_input_tokens`.
+    #[serde(skip_serializing_if = "is_zero")]
+    cached_image_input_tokens: u64,
 }
 
 fn is_zero(count: &u64) -> bool {
@@ -58,6 +66,8 @@ impl TokenUsage {
             cached_input_tokens: cached.unwrap_or_default().min(input),
             output_tokens: output,
             audio_input_tokens: 0,
+            image_input_tokens: 0,
+            cached_image_input_tokens: 0,
         })
     }
 
@@ -139,8 +149,9 @@ impl TokenUsage {
     }
 
     /// One OpenAI Realtime response (`response.done`'s `response` object).
-    /// Uncached audio tokens go in `audio_input_tokens`, while text, image
-    /// and cached tokens stay in `input_tokens` so nothing is counted twice.
+    /// Uncached audio tokens go in `audio_input_tokens`; uncached and cached
+    /// image tokens go in `image_input_tokens` and `cached_image_input_tokens`
+    /// so each modality is billed at its own rate with nothing counted twice.
     pub fn openai_realtime(response: &Value) -> Option<Self> {
         let u = &response["usage"];
         let total_input = u["input_tokens"].as_u64()?;
@@ -150,17 +161,38 @@ impl TokenUsage {
         if audio_total == 0 {
             return None;
         }
-        let cached_total = details["cached_tokens"].as_u64().unwrap_or_default();
+        let cached_total = details["cached_tokens"]
+            .as_u64()
+            .unwrap_or_default()
+            .min(total_input);
         let cached_audio = details["cached_tokens_details"]["audio_tokens"]
             .as_u64()
             .unwrap_or_default()
             .min(audio_total)
             .min(cached_total);
         let uncached_audio = audio_total.saturating_sub(cached_audio);
-        let non_audio_input = total_input.saturating_sub(uncached_audio);
-        Self::counts(non_audio_input, Some(cached_total), output).map(|usage| Self {
-            audio_input_tokens: uncached_audio,
-            ..usage
+        let remaining_cached = cached_total.saturating_sub(cached_audio);
+        let image_total = details["image_tokens"]
+            .as_u64()
+            .unwrap_or_default()
+            .min(total_input.saturating_sub(audio_total));
+        let cached_image = details["cached_tokens_details"]["image_tokens"]
+            .as_u64()
+            .unwrap_or_default()
+            .min(image_total)
+            .min(remaining_cached);
+        let uncached_image = image_total.saturating_sub(cached_image);
+        let text_and_cached_audio_input = total_input
+            .saturating_sub(uncached_audio)
+            .saturating_sub(image_total);
+        let cached_non_image = cached_total.saturating_sub(cached_image);
+        Self::counts(text_and_cached_audio_input, Some(cached_non_image), output).map(|usage| {
+            Self {
+                audio_input_tokens: uncached_audio,
+                image_input_tokens: uncached_image,
+                cached_image_input_tokens: cached_image,
+                ..usage
+            }
         })
     }
 }
@@ -243,19 +275,22 @@ mod tests {
                         "audio_tokens": 300,
                         "text_tokens": 500,
                         "image_tokens": 200,
-                        "cached_tokens": 150,
+                        "cached_tokens": 180,
                         "cached_tokens_details": {
                             "audio_tokens": 50,
-                            "text_tokens": 100
+                            "text_tokens": 100,
+                            "image_tokens": 30
                         }
                     }
                 }
             })),
             Some(TokenUsage {
-                input_tokens: 750,
+                input_tokens: 550,
                 cached_input_tokens: 150,
                 output_tokens: 40,
                 audio_input_tokens: 250,
+                image_input_tokens: 170,
+                cached_image_input_tokens: 30,
             })
         );
         assert_eq!(

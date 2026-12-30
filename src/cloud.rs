@@ -675,6 +675,16 @@ pub struct Audio {
     image: Option<String>,
 }
 
+impl Audio {
+    pub(crate) fn requested_realtime(&self) -> Option<bool> {
+        self.realtime
+    }
+
+    pub(crate) fn drop_image(&mut self) {
+        self.image = None;
+    }
+}
+
 fn openai_transcribe_form(
     data: Vec<u8>,
     keywords: &[String],
@@ -1298,13 +1308,29 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
+            let mut expected: Option<usize> = None;
             loop {
                 let n = sock.read(&mut chunk).await.unwrap();
                 if n == 0 {
                     break;
                 }
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() > 200 {
+                if expected.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        let len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected = Some(pos + 4 + len);
+                    }
+                }
+                if expected.is_some_and(|total| buf.len() >= total) {
                     break;
                 }
             }
