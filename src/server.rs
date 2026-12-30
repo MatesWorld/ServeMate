@@ -378,11 +378,6 @@ impl Server {
         });
     }
 
-    /// Whether `id` is the speech model or the cleanup model in use.
-    fn uses_model(&self, id: &str) -> bool {
-        uses(&self.settings.get(), id)
-    }
-
     /// Makes the speech side let go of a model. A decode holds the speech
     /// model; this waits for it off the request threads.
     async fn release_speech(&self, id: &str) -> Result<(), ServerError> {
@@ -433,7 +428,7 @@ impl Server {
             .await??;
         // A model that is gone is no longer the one in use.
         let cleans = |choice: &CleanupChoice| cleans_with(choice, id);
-        if self.uses_model(id) {
+        if uses(&self.settings.get(), id) {
             self.settings
                 .update(|config| {
                     config.speech_model.take_if(|model| model.as_str() == id);

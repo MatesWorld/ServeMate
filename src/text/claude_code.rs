@@ -470,11 +470,6 @@ impl ClaudeCode {
         }
     }
 
-    /// The newest trusted list of Claude Code's models.
-    fn list(&self) -> Listed {
-        manifest::provider(ID)
-    }
-
     /// What Claude Code last said it offers; nothing until it has.
     fn reported(&self) -> Vec<Reported> {
         let report = self.report.read().unwrap_or_else(|p| p.into_inner());
@@ -485,7 +480,7 @@ impl ClaudeCode {
 
     /// The models to offer now, each as exactly what would run.
     fn models(&self) -> Vec<ListedModel> {
-        offered(&self.list(), &self.reported())
+        offered(&manifest::provider(ID), &self.reported())
     }
 
     /// The models to offer, and each of `used` that Claude Code now lists
@@ -506,7 +501,7 @@ impl ClaudeCode {
     /// exact model it stands for. Normal speed then outlasts a short name
     /// moving to a newer model, and does not follow a switch to another model.
     fn speed_names(&self, chosen: Option<&str>) -> [String; 2] {
-        let list = self.list();
+        let list = manifest::provider(ID);
         let name = exact(chosen.unwrap_or(list.default_name()));
         [name.to_string(), resolve(&list, &self.reported(), name)]
     }
@@ -526,7 +521,7 @@ impl ClaudeCode {
 
     /// The exact model a request runs: the one `chosen`, else the default.
     pub fn exact_model(&self, chosen: Option<&str>) -> String {
-        let list = self.list();
+        let list = manifest::provider(ID);
         resolve(
             &list,
             &self.reported(),
@@ -608,10 +603,6 @@ impl ClaudeCode {
     /// asked: the status must then be asked for again.
     pub fn learned(&self) -> bool {
         self.learned.swap(false, Ordering::Relaxed)
-    }
-
-    fn default_model(&self) -> String {
-        self.exact_model(self.settings.get().claude_model.as_deref())
     }
 
     /// Asks Claude Code for one short answer from each model that only some
@@ -730,7 +721,7 @@ impl ClaudeCode {
         }
         let plan = self.plan();
         let settings = self.settings.get();
-        let chosen = self.default_model();
+        let chosen = self.exact_model(settings.claude_model.as_deref());
         let used = self.exact_model(saved_model(&settings));
         let models = self.models_and(&[&chosen, &used]);
         let (problem, action, account) = match auth {
@@ -948,7 +939,7 @@ impl ClaudeCode {
     }
 
     /// Whether Claude Code is installed and signed in, asked of the program
-    /// itself and remembered for a minute.
+    /// itself and remembered for `AUTH_LIFETIME`.
     async fn auth(&self) -> Auth {
         let mut cached = self.auth.lock().await;
         if let Some((at, auth)) = cached.as_ref() {
@@ -1194,19 +1185,7 @@ impl ClaudeCode {
         if purpose.result {
             arguments.extend(["--json-schema", &schema]);
         }
-        arguments.extend([
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--setting-sources",
-            "",
-            "--no-session-persistence",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-        ]);
+        arguments.extend_from_slice(STREAM_ARGS);
         let binary = file_stamp(&program);
         let mut command = command(&program, &arguments);
         if purpose.result {
@@ -1331,27 +1310,28 @@ pub(crate) fn program() -> Option<PathBuf> {
     super::install::find_in_dirs(&super::install::search_dirs(extra), names)
 }
 
+const STREAM_ARGS: &[&str] = &[
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--setting-sources",
+    "",
+    "--no-session-persistence",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+];
+
 /// Asks a Claude Code started for nothing else which models it offers the
 /// signed-in account. It is sent no prompt, so no model answers.
 async fn list_models(program: &std::path::Path, folder: &std::path::Path) -> Option<Vec<Reported>> {
     std::fs::create_dir_all(folder).ok()?;
-    let arguments = [
-        "-p",
-        "--tools",
-        "",
-        "--strict-mcp-config",
-        "--setting-sources",
-        "",
-        "--no-session-persistence",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-    ];
     // Claude Code may ask Claude here: only then does it also name the
     // models it lists as older, which the account can still choose.
-    let mut child = command(program, &arguments)
+    let mut child = command(program, &["-p"])
+        .args(STREAM_ARGS)
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

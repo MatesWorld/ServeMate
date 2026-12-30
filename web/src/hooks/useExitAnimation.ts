@@ -1,9 +1,4 @@
-import {
-  useCallback,
-  useRef,
-  type MutableRefObject,
-  type RefObject,
-} from "react";
+import { useCallback, useRef, type RefObject } from "react";
 
 /** How long a leaving copy may stay if its animation never reports an end. */
 const LEAVE_TIMEOUT_MS = 400;
@@ -30,7 +25,7 @@ export function useExitAnimation<T extends HTMLElement>(
       // is still laid out here and its copy lands on the same pixels.
       if (!node && current.current) leave(current.current);
       current.current = node;
-      if (own) (own as MutableRefObject<T | null>).current = node;
+      if (own) own.current = node;
     },
     [own],
   );

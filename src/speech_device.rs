@@ -306,18 +306,15 @@ fn gpu_wins(cpu: &[Duration; 3], gpu: &[Duration; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     /// Loads a fake model, whose graphics card (when `gpu_loads`) transcribes
     /// the clips faster than its processor. Returns the device it ended on.
     fn run(choice_file: &Path, gpu_loads: bool) -> Result<Device> {
-        let opened = Cell::new(None);
         load(
             choice_file,
             true,
             true,
             |device| {
-                opened.set(Some(device));
                 if device == Device::Gpu && !gpu_loads {
                     anyhow::bail!("out of video memory");
                 }
@@ -336,8 +333,7 @@ mod tests {
                 }
                 .into())
             },
-        )?;
-        Ok(opened.get().unwrap())
+        )
     }
 
     #[test]

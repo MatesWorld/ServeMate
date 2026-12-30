@@ -52,6 +52,17 @@ pub struct Probe {
     pub account: Option<String>,
 }
 
+impl Probe {
+    fn empty(status: Status) -> Self {
+        Self {
+            models: vec![],
+            audio: status,
+            text: status,
+            account: None,
+        }
+    }
+}
+
 /// Where the local Codex CLI lives and how to run or update it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Discovered {
@@ -139,29 +150,12 @@ fn discover_in_dirs(dirs: &[PathBuf]) -> Option<Discovered> {
                 .iter()
                 .map(|name| dir.join(name))
                 .find(|path| path.is_file());
-            match (vendored, shim) {
-                (Some(runtime), Some(updater)) => {
-                    return Some(Discovered {
-                        runtime,
-                        updater,
-                        npm_managed: true,
-                    });
-                }
-                (None, Some(shim)) => {
-                    return Some(Discovered {
-                        runtime: shim.clone(),
-                        updater: shim,
-                        npm_managed: true,
-                    });
-                }
-                (Some(runtime), None) => {
-                    return Some(Discovered {
-                        runtime: runtime.clone(),
-                        updater: runtime,
-                        npm_managed: true,
-                    });
-                }
-                (None, None) => {}
+            if let Some(runtime) = vendored.or_else(|| shim.clone()) {
+                return Some(Discovered {
+                    updater: shim.unwrap_or_else(|| runtime.clone()),
+                    runtime,
+                    npm_managed: true,
+                });
             }
         }
         #[cfg(not(windows))]
@@ -294,12 +288,7 @@ fn command(program: &Path, home: &Home) -> Result<Command> {
 
 pub async fn probe_account(home: &Home, action: Option<bool>) -> Result<Probe> {
     let Some(program) = program() else {
-        return Ok(Probe {
-            models: vec![],
-            audio: Status::NotInstalled,
-            text: Status::NotInstalled,
-            account: None,
-        });
+        return Ok(Probe::empty(Status::NotInstalled));
     };
     if let Some(login) = action {
         let mut cmd = command(&program, home)?;
@@ -315,22 +304,12 @@ pub async fn probe_account(home: &Home, action: Option<bool>) -> Result<Probe> {
             return Err(failed());
         }
         if !login {
-            return Ok(Probe {
-                models: vec![],
-                audio: Status::NotSignedIn,
-                text: Status::NotSignedIn,
-                account: None,
-            });
+            return Ok(Probe::empty(Status::NotSignedIn));
         }
     }
     // The auth file belongs to Codex. Never read or return its contents.
     if !has_sign_in(home) {
-        return Ok(Probe {
-            models: vec![],
-            audio: Status::NotSignedIn,
-            text: Status::NotSignedIn,
-            account: None,
-        });
+        return Ok(Probe::empty(Status::NotSignedIn));
     }
     timeout(Duration::from_secs(12), async {
         Harness::start(command(&program, home)?)
@@ -340,10 +319,6 @@ pub async fn probe_account(home: &Home, action: Option<bool>) -> Result<Probe> {
     })
     .await
     .map_err(|_| timed_out())?
-}
-
-pub async fn account(home: &Home, action: Option<bool>) -> Result<Status> {
-    Ok(probe_account(home, action).await?.audio)
 }
 
 pub async fn dictate(home: &Home, recording: Recording) -> Result<GeneratedText> {
@@ -536,27 +511,23 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Harness<R, W> {
             .call(2, "account/read", json!({"refreshToken":false}))
             .await?;
         if account["account"]["type"] != "chatgpt" {
-            return Ok(Probe {
-                models: vec![],
-                audio: Status::NotSignedIn,
-                text: Status::NotSignedIn,
-                account: None,
-            });
+            return Ok(Probe::empty(Status::NotSignedIn));
         }
         let email = extract_account(&account);
         let models = self.call(3, "model/list", json!({"limit":100})).await?;
+        let available = text_models(&models);
         Ok(Probe {
-            models: text_models(&models),
             audio: if supports_audio(&models) {
                 Status::Ready
             } else {
                 Status::Unavailable
             },
-            text: if supports_text(&models) {
-                Status::Ready
-            } else {
+            text: if available.is_empty() {
                 Status::Unavailable
+            } else {
+                Status::Ready
             },
+            models: available,
             account: email,
         })
     }
@@ -675,32 +646,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Harness<R, W> {
         fast: bool,
         form: bool,
     ) -> Result<GeneratedText> {
+        let with_note = form.then(|| format!("{instructions}\n\n{RESULT_NOTE}"));
+        let instructions = with_note.as_deref().unwrap_or(instructions);
+        let thread_id = self.start_thread(instructions, model, fast).await?;
+        let mut params = json!({
+            "threadId": thread_id,
+            "effort": effort.name(),
+            "input": [
+                {"type":"text","text":input,"text_elements":[]}
+            ],
+        });
         if !form {
-            let thread_id = self.start_thread(instructions, model, fast).await?;
-            let params = json!({
-                "threadId": thread_id,
-                "effort": effort.name(),
-                "input": [
-                    {"type":"text","text":input,"text_elements":[]}
-                ]
-            });
             return self
                 .run_turn(&thread_id, params, |raw| {
                     parse_text_reply(raw).map(Reply::Text)
                 })
                 .await;
         }
-        let instructions = format!("{instructions}\n\n{RESULT_NOTE}");
-        let thread_id = self.start_thread(&instructions, model, fast).await?;
-        let params = json!({
-            "threadId": thread_id,
-            "effort": effort.name(),
-            "input": [
-                {"type":"text","text":input,"text_elements":[]}
-            ],
-            // Strict, so every field is listed and an unused one is empty.
-            "outputSchema": result::schema(true),
-        });
+        // Strict, so every field is listed and an unused one is empty.
+        params["outputSchema"] = result::schema(true);
         let mut replies = 0;
         let form = |raw: &str| {
             replies += 1;
@@ -732,10 +696,6 @@ fn supports_audio(models: &Value) -> bool {
                     .is_some_and(|types| types.iter().any(|t| t == "audio"))
         })
     })
-}
-
-fn supports_text(models: &Value) -> bool {
-    !text_models(models).is_empty()
 }
 
 fn text_models(models: &Value) -> Vec<ModelInfo> {
@@ -899,7 +859,10 @@ mod tests {
     #[tokio::test]
     async fn new_profile_cannot_use_an_existing_codex_login() {
         let dir = tempfile::tempdir().unwrap();
-        let status = account(&Home::at(dir.path()), None).await.unwrap();
+        let status = probe_account(&Home::at(dir.path()), None)
+            .await
+            .unwrap()
+            .audio;
         assert!(matches!(status, Status::NotInstalled | Status::NotSignedIn));
     }
 
@@ -907,19 +870,20 @@ mod tests {
     fn audio_and_text_modalities_must_be_on_the_requested_model() {
         let mut models = json!({"data":[{"model":MODEL,"inputModalities":["text"]},{"model":"other","inputModalities":["audio"]}]});
         assert!(!supports_audio(&models));
-        assert!(supports_text(&models));
+        assert!(!text_models(&models).is_empty());
         models["data"][0]["inputModalities"] = json!(["audio", "text"]);
         assert!(supports_audio(&models));
-        assert!(supports_text(&models));
+        assert!(!text_models(&models).is_empty());
         // Default modalities include text when omitted.
         let omitted = json!({"data":[{"model":MODEL}]});
         assert!(!supports_audio(&omitted));
-        assert!(supports_text(&omitted));
+        assert!(!text_models(&omitted).is_empty());
         // Only Astra may dictate. Any advertised text model can clean up.
         let other = json!({"data":[{"model":"other","inputModalities":["text","audio"]}]});
         assert!(!supports_audio(&other));
-        assert!(supports_text(&other));
-        assert_eq!(text_models(&other)[0].id, "other");
+        let available = text_models(&other);
+        assert!(!available.is_empty());
+        assert_eq!(available[0].id, "other");
     }
 
     #[test]
@@ -1155,11 +1119,23 @@ mod tests {
             .join("codex.exe");
         std::fs::create_dir_all(vendored.parent().unwrap()).unwrap();
         std::fs::write(&vendored, "").unwrap();
+        let discover = || discover_in_dirs(std::slice::from_ref(&npm)).unwrap();
+        let found = discover();
+        assert_eq!(found.runtime, vendored);
+        assert_eq!(found.updater, vendored);
+        assert!(found.npm_managed);
+
         let cmd = npm.join("codex.cmd");
         std::fs::write(&cmd, "").unwrap();
 
-        let found = discover_in_dirs(&[npm]).unwrap();
+        let found = discover();
         assert_eq!(found.runtime, vendored);
+        assert_eq!(found.updater, cmd);
+        assert!(found.npm_managed);
+
+        std::fs::remove_file(&vendored).unwrap();
+        let found = discover();
+        assert_eq!(found.runtime, cmd);
         assert_eq!(found.updater, cmd);
         assert!(found.npm_managed);
     }

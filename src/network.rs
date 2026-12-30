@@ -939,6 +939,14 @@ mod tests {
         assert!(!String::from_utf8_lossy(&answer).contains("HTTP/1.1"));
     }
 
+    async fn take(door: &Door, peer: SocketAddr) -> (TcpStream, Option<Connection>) {
+        let near = TcpStream::connect((Ipv4Addr::LOCALHOST, door.port))
+            .await
+            .unwrap();
+        let (stream, _) = door.listener.as_ref().unwrap().accept().await.unwrap();
+        (near, door.connection(stream, peer))
+    }
+
     #[tokio::test]
     async fn a_stalled_handshake_ends_and_a_full_door_still_takes_this_computer() {
         use tokio::io::AsyncReadExt;
@@ -949,16 +957,8 @@ mod tests {
             .await
             .unwrap();
         let remote: SocketAddr = "192.168.1.20:5000".parse().unwrap();
-        let take = |peer: SocketAddr| {
-            let door = &door;
-            async move {
-                let near = TcpStream::connect((host, door.port)).await.unwrap();
-                let (stream, _) = door.listener.as_ref().unwrap().accept().await.unwrap();
-                (near, door.connection(stream, peer))
-            }
-        };
         // Another device connects and never says a word.
-        let (_silent, stalled) = take(remote).await;
+        let (_silent, stalled) = take(&door, remote).await;
         let mut stalled = stalled.unwrap();
         let mut byte = [0u8; 1];
         let ended = stalled.read(&mut byte).await.unwrap_err();
@@ -970,23 +970,25 @@ mod tests {
         let device = |n: usize| SocketAddr::from(([192, 168, 2, n as u8], 5000));
         let mut held = Vec::new();
         for n in 0..MOST_REMOTE_CONNECTIONS {
-            held.push(take(device(n)).await);
+            held.push(take(&door, device(n)).await);
         }
         assert!(held.iter().all(|(_, connection)| connection.is_some()));
-        assert!(take(device(200)).await.1.is_none());
-        assert!(take("127.0.0.1:5000".parse().unwrap()).await.1.is_some());
+        assert!(take(&door, device(200)).await.1.is_none());
+        assert!(take(&door, "127.0.0.1:5000".parse().unwrap())
+            .await
+            .1
+            .is_some());
         // A place comes free when a connection ends.
         held.pop();
-        assert!(take(device(200)).await.1.is_some());
+        assert!(take(&door, device(200)).await.1.is_some());
     }
 
     /// A connection taken as the door takes another device's from `peer`,
     /// with its TLS handshake done.
     async fn handshaken(door: &Door, peer: SocketAddr) -> (TlsStream, Connection) {
         use tokio::io::AsyncWriteExt;
-        let near = TcpStream::connect(("127.0.0.1", door.port)).await.unwrap();
-        let (stream, _) = door.listener.as_ref().unwrap().accept().await.unwrap();
-        let mut taken = door.connection(stream, peer).unwrap();
+        let (near, taken) = take(door, peer).await;
+        let mut taken = taken.unwrap();
         let (near, flushed) =
             tokio::join!(any_key_client().connect(server_name(), near), taken.flush());
         flushed.unwrap();
@@ -1078,29 +1080,24 @@ mod tests {
         let door = Door::open(Arc::clone(&server), 0, Some(host), false)
             .await
             .unwrap();
-        let take = |peer: SocketAddr| {
-            let door = &door;
-            async move {
-                let near = TcpStream::connect((host, door.port)).await.unwrap();
-                let (stream, _) = door.listener.as_ref().unwrap().accept().await.unwrap();
-                (near, door.connection(stream, peer))
-            }
-        };
         let from = |port: u16| SocketAddr::from(([192, 168, 1, 40], port));
         let mut held = Vec::new();
         for port in 0..MOST_FROM_ONE_ADDRESS as u16 {
-            held.push(take(from(port)).await);
+            held.push(take(&door, from(port)).await);
         }
         assert!(held.iter().all(|(_, connection)| connection.is_some()));
         // One more from that address is closed; another address gets in.
-        assert!(take(from(100)).await.1.is_none());
-        assert!(take("192.168.1.41:5000".parse().unwrap()).await.1.is_some());
+        assert!(take(&door, from(100)).await.1.is_none());
+        assert!(take(&door, "192.168.1.41:5000".parse().unwrap())
+            .await
+            .1
+            .is_some());
         // A key works on one of them: it no longer counts.
         let connection = held[0].1.as_mut().unwrap();
         connection.trust.grant(Caller::Owner);
         let mut byte = [0u8; 1];
         let _ = tokio::time::timeout(Duration::from_millis(50), connection.read(&mut byte)).await;
-        assert!(take(from(101)).await.1.is_some());
+        assert!(take(&door, from(101)).await.1.is_some());
     }
 
     fn sharing_server(dir: &std::path::Path) -> Arc<Server> {
@@ -1176,18 +1173,8 @@ mod tests {
         // takes another device's.
         let _own_end = TcpStream::connect((host, door.port)).await.unwrap();
         let (mut own, _) = door.accept().await;
-        let other_end = TcpStream::connect((host, door.port)).await.unwrap();
-        let (stream, _) = door.listener.as_ref().unwrap().accept().await.unwrap();
-        let mut other = door
-            .connection(stream, "192.168.1.20:5000".parse().unwrap())
-            .unwrap();
-        // Another device speaks TLS.
-        let (other_end, flushed) = tokio::join!(
-            any_key_client().connect(server_name(), other_end),
-            other.flush()
-        );
-        let mut other_end = other_end.unwrap();
-        flushed.unwrap();
+        let (mut other_end, mut other) =
+            handshaken(&door, "192.168.1.20:5000".parse().unwrap()).await;
         // A device that was added: its key worked.
         other.trust.grant(Caller::Owner);
 

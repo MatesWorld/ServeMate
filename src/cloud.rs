@@ -316,10 +316,7 @@ fn update_key_choices(cfg: &mut crate::config::Config, id: &str, stored: bool) {
         cfg.cloud.stored.push(id.into());
         return;
     }
-    if matches!(
-        (cfg.cloud.speech, id),
-        (Some(Route::OpenaiApi), OPENAI) | (Some(Route::GeminiApi), GEMINI)
-    ) {
+    if cfg.cloud.speech.and_then(Route::api) == Some(id) {
         cfg.cloud.speech = Some(Route::Local);
     }
     cfg.cleanup.take_if(|choice| choice.provider == id);

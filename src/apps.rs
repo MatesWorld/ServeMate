@@ -39,7 +39,6 @@ use crate::server::Server;
 
 const APPS_FILE: &str = "apps.json";
 
-/// The most apps the server keeps.
 pub const MAX_APPS: usize = 16;
 /// The most controls in one app's section.
 pub const MAX_CONTROLS: usize = 24;
@@ -68,7 +67,6 @@ pub enum Control {
     Cleanup { label: String },
     /// The dictation settings: languages, writing style and instructions.
     Dictation { label: String },
-    /// On or off.
     Toggle {
         key: String,
         label: String,
@@ -953,20 +951,10 @@ mod tests {
 
 #[cfg(test)]
 mod http_tests {
-    use std::net::SocketAddr;
-
-    use axum::body::Body;
-    use axum::extract::ConnectInfo;
-    use axum::http::header;
-    use http_body_util::BodyExt;
     use serde_json::json;
-    use tower::ServiceExt;
 
     use super::*;
-    use crate::config::Settings;
-
-    const HERE: &str = "127.0.0.1:5000";
-    const ELSEWHERE: &str = "192.168.1.20:5000";
+    use crate::http::tests::{add_device, call as call_raw, server, ELSEWHERE, HERE};
 
     async fn call(
         server: &Arc<Server>,
@@ -981,55 +969,7 @@ mod http_tests {
         } else {
             body.to_string()
         };
-        call_raw(server, method, path, key, peer, body).await
-    }
-
-    async fn call_raw(
-        server: &Arc<Server>,
-        method: &str,
-        path: &str,
-        key: Option<&str>,
-        peer: &str,
-        body: String,
-    ) -> (StatusCode, Value) {
-        let mut request = axum::http::Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::HOST, "127.0.0.1:47800")
-            .header(header::CONTENT_TYPE, "application/json");
-        if let Some(key) = key {
-            request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
-        }
-        let mut request = request.body(Body::from(body)).unwrap();
-        request
-            .extensions_mut()
-            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
-        let response = crate::http::router(Arc::clone(server))
-            .oneshot(request)
-            .await
-            .unwrap();
-        let status = response.status();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        )
-    }
-
-    /// Adds a phone with the pairing link's secret; returns its key.
-    async fn add_device(server: &Arc<Server>) -> String {
-        let (_, made) = call(server, "POST", "/v1/pairing-code", None, HERE, Value::Null).await;
-        let link = url::Url::parse(made["link"].as_str().unwrap()).unwrap();
-        let secret = link
-            .query_pairs()
-            .find(|(name, _)| name == "code")
-            .unwrap()
-            .1
-            .into_owned();
-        let asked = json!({ "code": secret, "name": "Phone", "kind": "phone" });
-        let (status, added) = call(server, "POST", "/v1/devices", None, ELSEWHERE, asked).await;
-        assert_eq!(status, StatusCode::OK, "{added}");
-        added["key"].as_str().unwrap().to_string()
+        call_raw(server, method, path, key, peer, &body).await
     }
 
     fn talkmate() -> Value {
@@ -1043,8 +983,8 @@ mod http_tests {
     #[tokio::test]
     async fn two_apps_declare_read_change_and_go() {
         let dir = tempfile::tempdir().unwrap();
-        let server = Server::new(Arc::new(Settings::open(Home::at(dir.path())).unwrap()));
-        let device = add_device(&server).await;
+        let server = server(dir.path());
+        let (_, device) = add_device(&server, "Phone").await;
         let device = Some(device.as_str());
 
         // Nobody without a key.
@@ -1126,7 +1066,7 @@ mod http_tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (status, _) = call_raw(&server, "PUT", "/v1/apps/x", None, HERE, "{".into()).await;
+        let (status, _) = call_raw(&server, "PUT", "/v1/apps/x", None, HERE, "{").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let big = json!({"name": "x".repeat(MAX_BODY_BYTES), "controls": []});
         let (status, _) = call(&server, "PUT", "/v1/apps/x", None, HERE, big).await;

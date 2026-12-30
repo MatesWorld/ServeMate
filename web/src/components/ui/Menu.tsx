@@ -33,33 +33,20 @@ export const menuItemClass =
 /** The menu's popup. It opens below its trigger and flips when short of room. */
 export function MenuPanel({
   label,
-  width = 172,
-  placement = "below",
-  tall = false,
-  container,
   children,
 }: {
   label: string;
-  /** "max-content" fits the menu to its items. */
-  width?: number | "max-content";
-  /** "side" opens beside the trigger, for menus at the bottom of a sidebar. */
-  placement?: "below" | "side";
-  /** Grows to the room it has, where every item must stay in view. */
-  tall?: boolean;
-  /** Where the popup is put on the page, if not beside its trigger. */
-  container?: Element;
   children: ReactNode;
 }) {
   return (
     <MenuContent
       aria-label={label}
-      side={placement === "side" ? "inline-end" : "bottom"}
+      side="bottom"
       align="end"
-      sideOffset={placement === "side" ? 8 : 4}
+      sideOffset={4}
       collisionPadding={8}
-      container={container}
-      style={{ width }}
-      className={`${popupPanelClass} ${tall ? "min-w-[200px] max-h-(--available-height)" : "max-h-[min(240px,var(--available-height))]"}`}
+      style={{ width: 172 }}
+      className={`${popupPanelClass} max-h-[min(240px,var(--available-height))]`}
     >
       {children}
     </MenuContent>

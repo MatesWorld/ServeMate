@@ -77,16 +77,13 @@ import {
 const names = languageNames("en");
 /** The choice that turns cleanup off. */
 const OFF = "off";
-/** Each plan by the name its owner knows it by. */
-const planName = (p: Provider) => brand(p.id);
+
 function useConnections(
   status: Status,
   speech: boolean,
   onSigningIn: (s: SigningIn) => void,
-  opened: Partial<Opened>,
 ) {
   const [open, setOpen] = useState(false);
-  const onOpenChange = opened.onOpenChange ?? setOpen;
   const [keyFor, setKeyFor] = useState<Provider | null>(null);
   const active = speech ? status.cloud?.speech : status.cleanup?.provider;
   const choose = (id: string) => {
@@ -158,7 +155,7 @@ function useConnections(
           <KeyField
             provider={p}
             open={() => {
-              onOpenChange(false);
+              setOpen(false);
               setKeyFor(p);
             }}
           />
@@ -181,7 +178,7 @@ function useConnections(
     );
   };
   return {
-    opened: { open: opened.open ?? open, onOpenChange },
+    opened: { open, onOpenChange: setOpen },
     choose: (id: string) => choose(find(id)!.provider.id),
     selected: groups.find((g) => g.selected)?.id,
     details,
@@ -491,11 +488,6 @@ function LibraryWindow({
   );
 }
 
-type Opened = {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-};
-
 /** A model's mark in a list: how far its download is, a tick when it is in
     use, or a download mark when it is not here yet. */
 function markOf(
@@ -597,16 +589,15 @@ export function SpeechDropdown({
   status,
   onSigningIn,
   label,
-  ...opened
 }: {
   status: Status;
   label: string;
   onSigningIn: (s: SigningIn) => void;
-} & Partial<Opened>) {
+}) {
   const { wanted } = useServer();
   const models = status.models.filter((model) => model.kind === "speech");
   const used = models.find((model) => model.id === status.speech);
-  const routes = useConnections(status, true, onSigningIn, opened);
+  const routes = useConnections(status, true, onSigningIn);
   const active = status.cloud?.speech === "local" ? null : status.cloud?.speech;
   const { trigger, progress } = useTrigger(
     models,
@@ -641,13 +632,7 @@ export function SpeechDropdown({
           const about = model(id);
           if (!about) return routes.details(id);
           return (
-            about && (
-              <LocalDetails
-                model={about}
-                inUse={about === used}
-                extra={extra}
-              />
-            )
+            <LocalDetails model={about} inUse={about === used} extra={extra} />
           );
         }}
         extra={(id) => {
@@ -725,12 +710,11 @@ export function CleanupDropdown({
   status,
   label,
   onSigningIn,
-  ...opened
 }: {
   status: Status;
   label: string;
   onSigningIn: (signingIn: SigningIn) => void;
-} & Partial<Opened>) {
+}) {
   const { wanted } = useServer();
   const cleanup = status.cleanup;
   const models = status.models.filter((model) => model.kind === "text");
@@ -740,7 +724,7 @@ export function CleanupDropdown({
     ? models.find((model) => model.id === cleanup.model)
     : undefined;
 
-  const routes = useConnections(status, false, onSigningIn, opened);
+  const routes = useConnections(status, false, onSigningIn);
   // A model asked for is the choice until it is there, so what was in use,
   // Off among them, can be chosen again meanwhile. Nothing cleans up: "Off"
   // is ticked once the owner chose it.
@@ -837,7 +821,7 @@ export function CodeSignIn({
   };
   return (
     <Window
-      title={`Sign in to ${planName(provider)}`}
+      title={`Sign in to ${brand(provider.id)}`}
       width={440}
       onClose={onClose}
     >
