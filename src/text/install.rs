@@ -378,7 +378,6 @@ pub fn update_succeeded(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct JobState {
     running: bool,
-    failed: bool,
     for_install: bool,
 }
 
@@ -407,7 +406,7 @@ struct Inner {
     /// Serializes `--version` probes so concurrent status checks share one run.
     version_probe: tokio::sync::Mutex<()>,
     http: reqwest::Client,
-    changes: Option<Changes>,
+    changes: Changes,
 }
 
 /// Tracks running/failed installs and updates and caches installed and latest
@@ -417,18 +416,8 @@ pub struct Installs {
     inner: Arc<Inner>,
 }
 
-impl Default for Installs {
-    fn default() -> Self {
-        Self::with_changes(None)
-    }
-}
-
 impl Installs {
     pub fn new(changes: Changes) -> Self {
-        Self::with_changes(Some(changes))
-    }
-
-    fn with_changes(changes: Option<Changes>) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(LATEST_CONNECT_TIMEOUT)
             .timeout(LATEST_REQUEST_TIMEOUT)
@@ -456,27 +445,20 @@ impl Installs {
         let installed_versions = lock(&self.inner.installed);
         let latest_versions = lock(&self.inner.latest);
         for status in statuses {
-            if !is_managed(status.id) {
-                continue;
-            }
             let missing = status.action == Some(Action::Install)
                 || status.problem == Some(Problem::NotInstalled);
-            let job = jobs.get(status.id).copied();
+            let command = if missing {
+                install_command(status.id)
+            } else {
+                update_command(status.id)
+            };
+            let Some(command) = command else {
+                continue;
+            };
             if missing {
-                let Some(command) = install_command(status.id) else {
-                    continue;
-                };
                 status.version = None;
                 status.latest_version = None;
-                status.install = Some(Install {
-                    command,
-                    installing: job.is_some_and(|j| j.running),
-                    failed: job.is_some_and(|j| !j.running && j.failed && j.for_install),
-                });
             } else {
-                let Some(command) = update_command(status.id) else {
-                    continue;
-                };
                 let version = installed_versions
                     .get(status.id)
                     .and_then(|cached| cached.version.clone());
@@ -485,12 +467,13 @@ impl Installs {
                     .and_then(|cached| cached.version.as_deref());
                 status.latest_version = latest_version(version.as_deref(), latest);
                 status.version = version;
-                status.install = Some(Install {
-                    command,
-                    installing: job.is_some_and(|j| j.running),
-                    failed: job.is_some_and(|j| !j.running && j.failed && !j.for_install),
-                });
             }
+            let job = jobs.get(status.id);
+            status.install = Some(Install {
+                command,
+                installing: job.is_some_and(|j| j.running),
+                failed: job.is_some_and(|j| !j.running && j.for_install == missing),
+            });
         }
     }
 
@@ -595,9 +578,7 @@ impl Installs {
             let changed = installs.fetch_and_store_latest(provider, npm_managed).await;
             lock(&installs.inner.latest_inflight).remove(provider);
             if changed {
-                if let Some(changes) = &installs.inner.changes {
-                    changes.tell();
-                }
+                installs.inner.changes.tell();
             }
         });
     }
@@ -649,7 +630,6 @@ impl Installs {
             provider.to_string(),
             JobState {
                 running: true,
-                failed: false,
                 for_install,
             },
         );
@@ -667,7 +647,6 @@ impl Installs {
                 provider.to_string(),
                 JobState {
                     running: false,
-                    failed: true,
                     for_install,
                 },
             );
@@ -716,7 +695,7 @@ pub async fn probe_version(provider: &str, program: &Path) -> Option<String> {
 /// Runs a fixed official install `command`: in PowerShell on Windows, else in
 /// `/bin/sh`. Returns whether it succeeded; what went wrong is logged.
 pub async fn run_install(provider: &str, command: &str) -> bool {
-    let mut process = if cfg!(windows) {
+    let process = if cfg!(windows) {
         let mut process = Command::new("powershell.exe");
         process.args([
             "-NoProfile",
@@ -732,46 +711,16 @@ pub async fn run_install(provider: &str, command: &str) -> bool {
         process.args(["-c", command]);
         process
     };
-    process
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    strip_provider_env(provider, &mut process, true);
-    if provider == codex::ID {
-        // Official Codex install scripts honor this to skip prompts and never
-        // launch interactive Codex after installation.
-        process.env("CODEX_NON_INTERACTIVE", "1");
-    }
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(CREATE_NO_WINDOW);
-    }
-    run_command_with_timeout(command, process).await
+    run_command_with_timeout(provider, command, process).await
 }
 
 /// Runs the installed CLI's fixed `update` subcommand directly without shell
 /// interpolation, noninteractively.
 pub async fn run_update(provider: &str, updater: &Path) -> bool {
     let mut process = Command::new(updater);
-    process
-        .arg("update")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    strip_provider_env(provider, &mut process, true);
-    if provider == codex::ID {
-        process.env("CODEX_NON_INTERACTIVE", "1");
-    }
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(CREATE_NO_WINDOW);
-    }
+    process.arg("update");
     let label = update_command(provider).unwrap_or("update");
-    run_command_with_timeout(label, process).await
+    run_command_with_timeout(provider, label, process).await
 }
 
 fn strip_provider_env(provider: &str, process: &mut Command, allow_self_update: bool) {
@@ -788,7 +737,23 @@ fn strip_provider_env(provider: &str, process: &mut Command, allow_self_update: 
     }
 }
 
-async fn run_command_with_timeout(label: &str, mut process: Command) -> bool {
+async fn run_command_with_timeout(provider: &str, label: &str, mut process: Command) -> bool {
+    process
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    strip_provider_env(provider, &mut process, true);
+    if provider == codex::ID {
+        // Official Codex install scripts honor this to skip prompts and never
+        // launch interactive Codex after installation.
+        process.env("CODEX_NON_INTERACTIVE", "1");
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        process.creation_flags(CREATE_NO_WINDOW);
+    }
     match tokio::time::timeout(TIMEOUT, process.output()).await {
         Ok(Ok(output)) if output.status.success() => true,
         Ok(Ok(output)) => {
@@ -818,18 +783,18 @@ async fn fetch_latest_version(
     match provider {
         claude_code::ID => {
             let text = fetch_text(http, CLAUDE_LATEST_URL).await?;
-            parse_claude_latest(&text)
+            parse_version(&text)
         }
         antigravity::ID => {
             let platform = antigravity_platform()?;
             let url = format!("{AGY_MANIFEST_BASE_URL}/{platform}.json");
             let text = fetch_text(http, &url).await?;
-            parse_antigravity_latest(&text)
+            parse_json_version(&text)
         }
         codex::ID => {
             if npm_managed {
                 if let Some(text) = fetch_text(http, CODEX_NPM_LATEST_URL).await {
-                    if let Some(version) = parse_codex_npm_latest(&text) {
+                    if let Some(version) = parse_json_version(&text) {
                         return Some(version);
                     }
                 }
@@ -842,7 +807,7 @@ async fn fetch_latest_version(
                     }
                 }
                 let text = fetch_text(http, CODEX_NPM_LATEST_URL).await?;
-                parse_codex_npm_latest(&text)
+                parse_json_version(&text)
             }
         }
         _ => None,
@@ -857,16 +822,7 @@ async fn fetch_text(http: &reqwest::Client, url: &str) -> Option<String> {
     response.text().await.ok()
 }
 
-fn parse_claude_latest(body: &str) -> Option<String> {
-    parse_version(body)
-}
-
-fn parse_antigravity_latest(body: &str) -> Option<String> {
-    let json: serde_json::Value = serde_json::from_str(body).ok()?;
-    parse_version(json.get("version")?.as_str()?)
-}
-
-fn parse_codex_npm_latest(body: &str) -> Option<String> {
+fn parse_json_version(body: &str) -> Option<String> {
     let json: serde_json::Value = serde_json::from_str(body).ok()?;
     parse_version(json.get("version")?.as_str()?)
 }
@@ -972,7 +928,7 @@ mod tests {
 
     #[test]
     fn install_object_is_present_when_missing_and_when_installed() {
-        let installs = Installs::default();
+        let installs = Installs::new(Changes::default());
         lock(&installs.inner.installed).insert(
             antigravity::ID.into(),
             CachedInstalled {
@@ -1064,7 +1020,7 @@ mod tests {
 
     #[test]
     fn concurrent_jobs_are_guarded_and_install_failures_do_not_bleed_into_updates() {
-        let installs = Installs::default();
+        let installs = Installs::new(Changes::default());
         assert!(installs.begin(codex::ID, true));
         assert!(!installs.begin(codex::ID, true));
         assert!(!installs.begin(codex::ID, false));
@@ -1182,14 +1138,13 @@ mod tests {
 
     #[test]
     fn parses_official_latest_version_payloads() {
-        assert_eq!(parse_claude_latest("2.1.346\n").as_deref(), Some("2.1.346"));
+        assert_eq!(parse_version("2.1.346\n").as_deref(), Some("2.1.346"));
         assert_eq!(
-            parse_antigravity_latest(r#"{"version":"1.5.30","url":"https://example.com"}"#)
-                .as_deref(),
+            parse_json_version(r#"{"version":"1.5.30","url":"https://example.com"}"#).as_deref(),
             Some("1.5.30")
         );
         assert_eq!(
-            parse_codex_npm_latest(r#"{"name":"@openai/codex","version":"0.177.4"}"#).as_deref(),
+            parse_json_version(r#"{"name":"@openai/codex","version":"0.177.4"}"#).as_deref(),
             Some("0.177.4")
         );
         assert_eq!(

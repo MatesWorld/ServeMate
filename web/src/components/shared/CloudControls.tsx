@@ -1,4 +1,5 @@
 import { useEffect, useId, useState, useRef } from "react";
+import type { Provider, Status } from "@/server";
 import { ToggleGroup, ToggleGroupItem } from "@/components/shadcn/toggle-group";
 import { Button } from "@/components/shadcn/button";
 import { InfoTooltip } from "@/components/ui/Tooltip";
@@ -8,7 +9,6 @@ import { Row, Picker } from "./SettingsRows";
 import { CONTROL_WIDTH } from "./ModelDropdown";
 
 const words: Record<string, string> = {
-  accounts: "Your AI accounts",
   model: "Model",
   speechModel: "Speech model",
   cleanupModel: "Cleanup model",
@@ -61,29 +61,9 @@ export const cleanupTip = (route?: string | null) =>
       ? words.gem
       : undefined;
 
-function useWords() {
-  return (word: string) => words[word] ?? word;
-}
+const t = (word: string) => words[word] ?? word;
 
-type Provider = {
-  kind: "chat" | "completion";
-  id: string;
-  name: string;
-  ready: boolean;
-  dictation_model?: string | null;
-  models?: { id: string; name: string; fast?: boolean; efforts?: string[] }[];
-  default_model?: string | null;
-  effort?: string | null;
-  fast?: boolean;
-  fast_allowed?: boolean;
-  fast_refused?: boolean;
-};
-type Cloud = {
-  openai_batch: boolean;
-  gemini_batch: boolean;
-  smart: boolean;
-  delay: string;
-};
+type Cloud = Status["cloud"];
 type Change = (change: {
   cloud?: Partial<Cloud> & {
     provider?: string;
@@ -125,8 +105,8 @@ const groups = [
   ["claude_code", "claude_api"],
   ["antigravity", "gemini_api"],
 ];
-export function useRoutes<P extends Provider>(
-  providers: P[],
+export function useRoutes(
+  providers: Provider[],
   speech: boolean,
   active: string | null | undefined,
   choose: (id: string) => void,
@@ -253,7 +233,6 @@ export function SpeechRows({
   change: Change;
   provider?: Provider;
 }) {
-  const t = useWords();
   if (!route || route === "local") return null;
   if (route === "codex") return fixed(t("model"), astra);
   if (route === "antigravity")
@@ -331,7 +310,6 @@ export function CleanupRows({
   model?: string | null;
   change: Change;
 }) {
-  const t = useWords();
   if (locked)
     return route === "codex" ? (
       <>
@@ -339,8 +317,7 @@ export function CleanupRows({
         {fixed(t("effort"), t("low"))}
       </>
     ) : null;
-  if (!p || (!p.ready && !api(p.id)) || !p.models?.length || p.id === "local")
-    return null;
+  if (!p?.models?.length) return null;
   const selected = model ?? p.default_model ?? null;
   const info = p.models.find((m) => m.id === selected);
   const cloud = api(p.id) || p.id === "codex";
@@ -393,7 +370,6 @@ export function Fast({
   model?: string | null;
   change: Change;
 }) {
-  const t = useWords();
   if (
     !p.ready ||
     !p.models?.find((m) => m.id === (model ?? p.default_model))?.fast
@@ -446,7 +422,6 @@ export function KeyField({
   provider: Provider;
   open: () => void;
 }) {
-  const t = useWords();
   return (
     <button
       type="button"
@@ -480,7 +455,6 @@ export function KeyDialog({
   close: () => void;
   save: (key: string | null) => Promise<boolean>;
 }) {
-  const t = useWords();
   const title = useId();
   const ref = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);

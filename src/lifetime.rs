@@ -152,12 +152,6 @@ pub async fn stop_running(home: &Home) -> Result<()> {
     anyhow::bail!("the server did not stop in time")
 }
 
-/// Whether `path` holds a running server's lock, for tests.
-#[cfg(test)]
-fn locked(path: &std::path::Path) -> bool {
-    lock(&Home::at(path)).unwrap().is_none()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,13 +163,12 @@ mod tests {
         let first = lock(&home)
             .unwrap()
             .expect("the first server gets the lock");
-        assert!(locked(dir.path()));
         assert!(lock(&home).unwrap().is_none());
         // A program another test starts can hold the file open for a moment
         // after it closes here, so the lock is let go first.
         first.unlock().unwrap();
         drop(first);
-        assert!(!locked(dir.path()));
+        assert!(lock(&home).unwrap().is_some());
     }
 
     #[test]

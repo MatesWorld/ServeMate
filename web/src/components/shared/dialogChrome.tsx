@@ -1,7 +1,4 @@
 import React from "react";
-import { ModalFrame } from "../ui/ModalFrame";
-
-export const ModalPanel = ModalFrame;
 
 /**
  * Input fields: 8px corners and a hairline that turns to the accent,
@@ -51,19 +48,6 @@ export const PrimaryButton: React.FC<ButtonProps> = ({
   />
 );
 
-/** A destructive confirmation: the same box filled with the error red. */
-export const DangerButton: React.FC<ButtonProps> = ({
-  className = "",
-  size = "regular",
-  ...props
-}) => (
-  <button
-    type="button"
-    className={`cursor-pointer inline-flex items-center justify-center gap-1.5 rounded-md bg-error ${size === "compact" ? "min-h-[30px] px-3 py-1 text-caption font-medium" : "min-h-9 px-5 py-1.5 text-button"} text-text-on-error transition-[opacity,scale] duration-100 hover:opacity-90 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100 ${className}`}
-    {...props}
-  />
-);
-
 /** The quiet companion: a surface-coloured box with a hairline ring. */
 export const SecondaryButton: React.FC<ButtonProps> = ({
   className = "",
@@ -76,23 +60,3 @@ export const SecondaryButton: React.FC<ButtonProps> = ({
     {...props}
   />
 );
-
-export const modalIconButtonClass =
-  "flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border bg-surface-raised text-text-primary transition-[background-color,scale] duration-100 hover:bg-overlay-hover active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100";
-
-/** The 32pt square utility tile (8px corners, hairline): a modal's close
-    control, or a row's "more" button. */
-export const ModalIconButton = React.forwardRef<
-  HTMLButtonElement,
-  React.ButtonHTMLAttributes<HTMLButtonElement>
->(({ className = "", children, ...props }, ref) => (
-  <button
-    ref={ref}
-    type="button"
-    className={`${modalIconButtonClass} ${className}`}
-    {...props}
-  >
-    {children}
-  </button>
-));
-ModalIconButton.displayName = "ModalIconButton";
