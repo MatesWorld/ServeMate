@@ -96,15 +96,15 @@ pub(crate) fn clean_keywords(terms: &[String]) -> Vec<String> {
     out
 }
 
-/// Filters language hints to ISO-639-1 two-letter codes and OpenAI's regional
-/// Chinese tags (`zh-cn`, `zh-tw`, `zh-hk`).
+/// Filters language hints to ISO-639-1 two-letter codes, Cantonese (`yue`),
+/// and OpenAI's regional Chinese tags (`zh-cn`, `zh-tw`, `zh-hk`).
 pub(crate) fn clean_languages(codes: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for raw in codes {
         let code = raw.trim().to_ascii_lowercase();
         let valid = (code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase()))
-            || matches!(code.as_str(), "zh-cn" | "zh-tw" | "zh-hk");
+            || matches!(code.as_str(), "yue" | "zh-cn" | "zh-tw" | "zh-hk");
         if valid && seen.insert(code.clone()) {
             out.push(code);
             if out.len() >= MAXIMUM_LANGUAGES {
@@ -501,7 +501,16 @@ async fn stream_to(
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => return Err(failed(())),
-            audio = local.recv(), if ready && !ended => {
+            audio = local.recv(), if ready => {
+                // Keep watching the desktop socket after `ended` so a cancelled
+                // dictation immediately drops the upstream provider request instead
+                // of leaving a paid turn running until the response deadline.
+                if ended {
+                    match audio {
+                        None | Some(Err(_)) | Some(Ok(Local::Close(_))) => return Ok(()),
+                        Some(Ok(_)) => continue,
+                    }
+                }
                 match audio.ok_or_else(|| failed(()))?.map_err(failed)? {
                     Local::Binary(pcm) if pcm.len() % 2 == 0 => {
                         total += pcm.len();
@@ -1238,5 +1247,102 @@ mod tests {
             })
         );
         fake.await.unwrap();
+    }
+
+    #[test]
+    fn clean_languages_accepts_cantonese_and_regional_chinese() {
+        let codes: Vec<String> = ["en", "YUE", "zh-HK", "zh-TW", "zh-CN", "yue", "invalid"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            clean_languages(&codes),
+            vec!["en", "yue", "zh-hk", "zh-tw", "zh-cn"]
+        );
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_after_end_cancels_upstream_request_promptly() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_url = format!("ws://{upstream_addr}/v1/realtime");
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let upstream = tokio::spawn(async move {
+            let (stream, _) = upstream_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            ws.send(Message::text(
+                json!({"type": "session.updated"}).to_string(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Ok(text) = msg.to_text() {
+                    if let Ok(ev) = serde_json::from_str::<Value>(text) {
+                        if ev["type"] == "response.create" {
+                            break;
+                        }
+                    }
+                }
+            }
+            // Wait for ServeMate to drop the upstream connection without ever replying.
+            while let Some(Ok(msg)) = ws.next().await {
+                if msg.is_close() {
+                    break;
+                }
+            }
+            let _ = closed_tx.send(());
+        });
+
+        let upstream_url_clone = upstream_url.clone();
+        let app = Router::new().route(
+            "/live",
+            get(move |ws: axum::extract::ws::WebSocketUpgrade| async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    let options = Options {
+                        delay: Delay::Low,
+                        smart: false,
+                        realtime: true,
+                        configured: true,
+                    };
+                    let _ = stream_to(
+                        &mut socket,
+                        &upstream_url_clone,
+                        true,
+                        "sk-test".into(),
+                        options,
+                    )
+                    .await;
+                })
+            }),
+        );
+        let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(local_listener, app).await.unwrap();
+        });
+
+        let (mut client, _) = connect_async(format!("ws://{local_addr}/live"))
+            .await
+            .unwrap();
+        client
+            .send(Message::text(json!({"preview": false}).to_string()))
+            .await
+            .unwrap();
+        client.send(Message::binary(vec![0u8; 3200])).await.unwrap();
+        client
+            .send(Message::text(json!({"type": "end"}).to_string()))
+            .await
+            .unwrap();
+        // Cancel immediately after ending while OpenAI has not replied yet.
+        client.close(None).await.unwrap();
+        drop(client);
+
+        tokio::time::timeout(Duration::from_secs(3), closed_rx)
+            .await
+            .expect("upstream socket should close promptly when desktop cancels")
+            .unwrap();
+        upstream.await.unwrap();
+        server.abort();
     }
 }
