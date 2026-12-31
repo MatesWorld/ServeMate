@@ -568,6 +568,9 @@ transcribe_status Tokenizer::encode_sentencepiece_bpe(const std::string &    tex
     // in rank order). Control / unknown pieces never match text.
     constexpr int32_t                        k_type_unknown = 2;
     constexpr int32_t                        k_type_control = 3;
+    // The whole vocabulary already has a lookup from load(), so only a
+    // sub-vocab range builds its own.
+    const bool                               whole = lo == 0 && hi == n_vocab;
     std::unordered_map<std::string, int32_t> pieces;
     int32_t                                  unk = -1;
     for (int id = lo; id < hi; ++id) {
@@ -575,9 +578,12 @@ transcribe_status Tokenizer::encode_sentencepiece_bpe(const std::string &    tex
         const int32_t       type  = token_type_.empty() ? 1 : token_type_[static_cast<size_t>(id)];
         if (type == k_type_unknown || piece == "<unk>") {
             unk = unk < 0 ? id : unk;
+            if (whole) {
+                break;
+            }
             continue;
         }
-        if (type != k_type_control && !piece.empty()) {
+        if (!whole && type != k_type_control && !piece.empty()) {
             pieces.emplace(piece, id);
         }
     }
@@ -588,14 +594,31 @@ transcribe_status Tokenizer::encode_sentencepiece_bpe(const std::string &    tex
         return TRANSCRIBE_ERR_GGUF;
     }
 
+    // Id of the first mergeable piece with this text, or -1. load()'s lookup
+    // keeps the first id of repeated text, which may be a control / unknown
+    // piece, so walk on from it to the first one that matches text.
+    const auto find_piece = [&](const std::string & piece) -> int32_t {
+        const auto & lookup = whole ? piece_to_id_ : pieces;
+        const auto   it     = lookup.find(piece);
+        if (it == lookup.end() || piece == "<unk>") {
+            return -1;
+        }
+        for (int id = it->second; id < hi; ++id) {
+            if (!is_control(id) && !is_unknown(id) && tokens_[static_cast<size_t>(id)] == piece) {
+                return id;
+            }
+        }
+        return -1;
+    };
+
     // Greedy merges: the highest-priority adjacent pair, leftmost on ties.
     for (;;) {
         size_t  best_at = symbols.size();
         int32_t best_id = std::numeric_limits<int32_t>::max();
         for (size_t i = 0; i + 1 < symbols.size(); ++i) {
-            const auto it = pieces.find(symbols[i] + symbols[i + 1]);
-            if (it != pieces.end() && it->second < best_id) {
-                best_id = it->second;
+            const int32_t id = find_piece(symbols[i] + symbols[i + 1]);
+            if (id >= 0 && id < best_id) {
+                best_id = id;
                 best_at = i;
             }
         }
@@ -608,8 +631,8 @@ transcribe_status Tokenizer::encode_sentencepiece_bpe(const std::string &    tex
 
     // As SentencePiece: a run of unknown symbols is one unknown piece.
     for (const std::string & sym : symbols) {
-        const auto    it = pieces.find(sym);
-        const int32_t id = it != pieces.end() ? it->second : unk;
+        const int32_t found = find_piece(sym);
+        const int32_t id    = found >= 0 ? found : unk;
         if (id == unk && !out_ids.empty() && out_ids.back() == unk) {
             continue;
         }
