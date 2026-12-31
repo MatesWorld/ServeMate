@@ -106,7 +106,6 @@ mod tests {
 
     #[tokio::test]
     async fn new_download_requests_the_helper_and_survives_a_failed_response() {
-        use std::sync::atomic::AtomicBool;
         use tokio::time::{timeout, Duration};
 
         let dir = tempfile::tempdir().unwrap();
@@ -144,7 +143,7 @@ mod tests {
         download.url = format!("http://{address}/model");
         download.bytes = 4;
         download.sha256 = format!("{:x}", Sha256::digest(b"base"));
-        lib.fetch(&download, &AtomicBool::new(false)).await.unwrap();
+        lib.fetch(&download, &Arc::default()).await.unwrap();
         timeout(Duration::from_secs(5), rx.recv())
             .await
             .unwrap()

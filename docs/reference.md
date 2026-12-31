@@ -44,6 +44,8 @@ cargo run --locked -- models
 
 Wait for `downloaded` next to `fluid_speech_pro`. ServeMate checks the size and SHA-256 checksum before installing the files. To delete this model, run `cargo run --locked -- remove fluid_speech_pro`.
 
+A download that loses its connection goes on from where it was, and gives up after five tries in a row that bring nothing new. A model that is one file also goes on after a restart: start its download again. ServeMate keeps the unfinished file as `<file>.partial` in the `models/` folder until then. A cancel removes it.
+
 With the server running, clients can start a download with `POST /v1/models/{id}`, follow `downloading` in [the status](#the-status) and wait for `installed` to become true. Use `DELETE /v1/models/{id}` to cancel or remove it. [Catalogue updates](#model-updates) are separate from model downloads.
 
 ### Transcribe a sample

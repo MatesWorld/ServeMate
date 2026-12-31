@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -538,6 +539,69 @@ impl std::ops::Deref for ModelStatus {
 struct Download {
     progress: f64,
     cancelled: Arc<AtomicBool>,
+    /// Told on a cancel, so that it does not wait for the network.
+    cancel: Arc<tokio::sync::Notify>,
+}
+
+/// How many tries in a row may bring nothing new before a download gives up.
+const FRUITLESS_TRIES: u32 = 5;
+/// How long an app-managed server keeps an unfinished download.
+const PARTIAL_KEPT_FOR: Duration = Duration::from_secs(7 * 86_400);
+
+/// Marks an error after which a download can go on from what it has: the
+/// connection or the server failed, not the file.
+#[derive(Debug)]
+struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the download was interrupted")
+    }
+}
+
+/// One file of a download, as far as it has come.
+struct Part {
+    file: std::fs::File,
+    /// The file's size, once it is known.
+    bytes: Option<u64>,
+    received: u64,
+    /// Of the files before this one and what this one has received.
+    hasher: Sha256,
+    /// The bytes and the hash of the files before this one.
+    before: (u64, Sha256),
+}
+
+impl Part {
+    /// Takes in what an earlier download left in the file. More than the
+    /// whole file is no part of it.
+    fn read_back(mut self, cancelled: &AtomicBool) -> anyhow::Result<Self> {
+        use std::io::Read;
+
+        let left = self.file.metadata()?.len();
+        if self.bytes.is_some_and(|bytes| left > bytes) {
+            self.restart()?;
+        }
+        let mut buffer = vec![0u8; 1024 * 1024];
+        loop {
+            anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "download cancelled");
+            let read = self.file.read(&mut buffer)?;
+            if read == 0 {
+                return Ok(self);
+            }
+            self.hasher.update(&buffer[..read]);
+            self.received += read as u64;
+        }
+    }
+
+    fn restart(&mut self) -> std::io::Result<()> {
+        use std::io::Seek;
+
+        self.file.set_len(0)?;
+        self.file.rewind()?;
+        self.received = 0;
+        self.hasher = self.before.1.clone();
+        Ok(())
+    }
 }
 
 mod cohere;
@@ -551,6 +615,9 @@ pub struct Library {
     downloads: Mutex<HashMap<&'static str, Download>>,
     context_changed: tokio::sync::Notify,
     http: reqwest::Client,
+    /// The wait before an interrupted download goes on, doubled for each
+    /// try that brings nothing new.
+    retry_wait: Duration,
     /// Told when a download starts, moves on or ends, and when a model goes.
     changes: Changes,
 }
@@ -571,10 +638,11 @@ impl Library {
             downloads: Mutex::new(HashMap::new()),
             context_changed: tokio::sync::Notify::new(),
             http: reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(15))
-                .read_timeout(std::time::Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(30))
                 .build()
                 .unwrap_or_default(),
+            retry_wait: Duration::from_secs(1),
         }
     }
 
@@ -601,8 +669,9 @@ impl Library {
 
     /// Removes everything in the models folder that no model of the
     /// catalogue uses: the files of models it no longer lists, and what a
-    /// download left behind. Only a model's file or folder, and the device
-    /// note beside it, stay. Run at start, before any download begins.
+    /// download left behind. Only a model's file or folder, the device note
+    /// beside it, and a recent download that can go on, stay. Run at start,
+    /// before any download begins.
     pub fn remove_unlisted(&self) {
         let Ok(entries) = std::fs::read_dir(&self.directory) else {
             return;
@@ -616,6 +685,12 @@ impl Library {
                 kept.insert(format!("{}.{}", model.file, cohere::EXTENSION));
             }
         }
+        kept.extend(
+            catalogue()
+                .offered()
+                .filter(|model| self.can_resume(model))
+                .map(|model| format!("{}.partial", model.file)),
+        );
         for entry in entries.flatten() {
             if kept.contains(&*entry.file_name().to_string_lossy()) {
                 continue;
@@ -681,6 +756,19 @@ impl Library {
         self.note(model, "partial")
     }
 
+    /// Whether a recent download of `model` can go on from its partial file.
+    /// A folder starts over: the sizes of its files are not known.
+    fn can_resume(&self, model: &ModelFile) -> bool {
+        let recent = |path: PathBuf| {
+            let modified = path.metadata()?.modified()?;
+            // A time in the future, after a change of the clock, is recent.
+            std::io::Result::Ok(modified.elapsed().unwrap_or_default() < PARTIAL_KEPT_FOR)
+        };
+        model.storage == Storage::File
+            && !self.path(model).exists()
+            && recent(self.partial(model)).unwrap_or(false)
+    }
+
     pub fn statuses(&self) -> Vec<ModelStatus> {
         let downloads = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
         // An app-managed server shows no model as new or retiring: its list
@@ -713,91 +801,68 @@ impl Library {
         if is_custom(id) {
             return Err(unknown(id));
         }
+        self.start(model);
+        Ok(())
+    }
+
+    fn start(self: &Arc<Self>, model: Arc<ModelFile>) {
         let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(tokio::sync::Notify::new());
         {
             let mut downloads = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
             if downloads.contains_key(model.id) {
-                return Ok(());
+                return;
             }
+            let left = std::fs::metadata(self.partial(&model)).map_or(0, |left| left.len());
             downloads.insert(
                 model.id,
                 Download {
-                    progress: 0.0,
+                    progress: progress(&model, left),
                     cancelled: Arc::clone(&cancelled),
+                    cancel: Arc::clone(&cancel),
                 },
             );
         }
         self.changes.tell();
         let library = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err(error) = library.fetch(&model, &cancelled).await {
-                let _ = model.storage.remove(&library.partial(&model));
-                if !cancelled.load(Ordering::Relaxed) {
+            let fetched = tokio::select! {
+                fetched = library.fetch(&model, &cancelled) => fetched,
+                () = cancel.notified() => Err(anyhow::anyhow!("download cancelled")),
+            };
+            // Under the lock: a removal either finds the download to cancel
+            // or the partial file to remove.
+            let mut downloads = library.downloads.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = fetched {
+                let cancelled = cancelled.load(Ordering::Relaxed);
+                if cancelled || model.storage == Storage::Folder || !error.is::<Interrupted>() {
+                    let _ = model.storage.remove(&library.partial(&model));
+                }
+                if !cancelled {
                     log::warn!("{} could not be downloaded: {error:#}", model.name);
                 }
             }
-            library
-                .downloads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(model.id);
+            downloads.remove(model.id);
+            drop(downloads);
             library.changes.tell();
         });
-        Ok(())
     }
 
-    async fn fetch(&self, model: &ModelFile, cancelled: &AtomicBool) -> anyhow::Result<()> {
-        use anyhow::Context;
-        use std::io::Write;
-
+    async fn fetch(&self, model: &ModelFile, cancelled: &Arc<AtomicBool>) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.directory)?;
         let partial = self.partial(model);
-        // What an earlier download left behind.
-        let _ = model.storage.remove(&partial);
-        // Each file: where it comes from, and where it goes.
-        let files: Vec<(String, PathBuf)> = match model.storage {
-            Storage::File => vec![(model.url.clone(), partial.clone())],
-            Storage::Folder => coreml_files(&model.url)
-                .into_iter()
-                .map(|(url, inside)| (url, partial.join(inside)))
-                .collect(),
-        };
-        let mut hasher = Sha256::new();
-        let mut received = 0u64;
-        for (url, path) in &files {
-            std::fs::create_dir_all(path.parent().context("a file has a folder")?)?;
-            let response = self
-                .http
-                .get(url)
-                .send()
-                .await?
-                .error_for_status()
-                .with_context(|| format!("download {}", model.name))?;
-            let mut file = std::fs::File::create(path)?;
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "download cancelled");
-                let chunk = chunk?;
-                file.write_all(&chunk)?;
-                hasher.update(&chunk);
-                received += chunk.len() as u64;
-                if let Some(download) = self
-                    .downloads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(model.id)
-                {
-                    download.progress = (received as f64 / model.bytes as f64).clamp(0.0, 0.99);
-                }
-                self.changes.tell();
-            }
-            file.sync_all()?;
+        if model.storage == Storage::Folder {
+            // What an earlier download left behind.
+            let _ = model.storage.remove(&partial);
         }
-        anyhow::ensure!(received == model.bytes, "the download was incomplete");
-        anyhow::ensure!(
-            format!("{:x}", hasher.finalize()) == model.sha256,
-            "the download failed its checksum"
-        );
+        let (mut intact, resumed) = self.fetch_files(model, cancelled).await?;
+        if !intact && resumed {
+            // What it went on from may have been damaged, or of another
+            // file: once more, from nothing.
+            model.storage.remove(&partial)?;
+            (intact, _) = self.fetch_files(model, cancelled).await?;
+        }
+        anyhow::ensure!(intact, "the download failed its checksum");
         // Under the downloads' lock, which a removal takes to cancel: a
         // removal either stops this install or finds the file to remove.
         let _downloads = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
@@ -810,6 +875,157 @@ impl Library {
         Ok(())
     }
 
+    /// Downloads what the partial file or folder of `model` lacks. Whether
+    /// it then has the right size and checksum, and whether it was put
+    /// together from more than one try.
+    async fn fetch_files(
+        &self,
+        model: &ModelFile,
+        cancelled: &Arc<AtomicBool>,
+    ) -> anyhow::Result<(bool, bool)> {
+        use anyhow::Context;
+
+        let partial = self.partial(model);
+        // Each file: where it comes from, where it goes, and its size.
+        let files: Vec<(String, PathBuf, Option<u64>)> = match model.storage {
+            Storage::File => vec![(model.url.clone(), partial, Some(model.bytes))],
+            Storage::Folder => coreml_files(&model.url)
+                .into_iter()
+                .map(|(url, inside)| (url, partial.join(inside), None))
+                .collect(),
+        };
+        let mut hasher = Sha256::new();
+        let mut received = 0u64;
+        let mut resumed = false;
+        for (url, path, bytes) in files {
+            std::fs::create_dir_all(path.parent().context("a file has a folder")?)?;
+            let file = std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            // `servemate download` can run beside a server.
+            if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+                return Err(
+                    anyhow::anyhow!("another program is downloading it").context(Interrupted)
+                );
+            }
+            let part = Part {
+                file,
+                bytes,
+                received: 0,
+                hasher: hasher.clone(),
+                before: (received, hasher),
+            };
+            let stop = Arc::clone(cancelled);
+            let mut part = tokio::task::spawn_blocking(move || part.read_back(&stop)).await??;
+            // A complete one too: only its checksum is left to see.
+            resumed |= part.received > 0;
+            let mut furthest = part.received;
+            let mut fruitless = 0;
+            while part.bytes != Some(part.received) {
+                let Err(error) = self.receive(model, &url, &mut part, cancelled).await else {
+                    break;
+                };
+                resumed |= part.received > 0;
+                if part.received > furthest {
+                    furthest = part.received;
+                    fruitless = 0;
+                }
+                fruitless += 1;
+                if !error.is::<Interrupted>() || fruitless == FRUITLESS_TRIES {
+                    return Err(error);
+                }
+                tokio::time::sleep(self.retry_wait * 2u32.pow(fruitless - 1)).await;
+            }
+            part.file.sync_all()?;
+            received += part.received;
+            hasher = part.hasher;
+        }
+        let intact = received == model.bytes && format!("{:x}", hasher.finalize()) == model.sha256;
+        Ok((intact, resumed))
+    }
+
+    /// Asks once for what `part` lacks, and adds what comes. When the server
+    /// does not go on from there, the part starts over.
+    async fn receive(
+        &self,
+        model: &ModelFile,
+        url: &str,
+        part: &mut Part,
+        cancelled: &AtomicBool,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use reqwest::{header, StatusCode};
+        use std::io::Write;
+
+        let mut request = self.http.get(url);
+        if part.received > 0 {
+            request = request.header(header::RANGE, format!("bytes={}-", part.received));
+        }
+        let response = request.send().await.context(Interrupted)?;
+        let status = response.status();
+        if part.received > 0 {
+            let range = response.headers().get(header::CONTENT_RANGE);
+            let range = range.and_then(|range| range.to_str().ok()).unwrap_or("");
+            let goes_on = range.starts_with(&format!("bytes {}-", part.received))
+                && part
+                    .bytes
+                    .is_some_and(|bytes| range.ends_with(&format!("/{bytes}")));
+            let refused = match status {
+                StatusCode::PARTIAL_CONTENT => !goes_on,
+                status => status == StatusCode::RANGE_NOT_SATISFIABLE,
+            };
+            if refused || status == StatusCode::OK {
+                part.restart()?;
+            }
+            if refused {
+                return Err(anyhow::anyhow!("the server could not go on").context(Interrupted));
+            }
+        }
+        let response = match response.error_for_status() {
+            Err(error)
+                if status.is_server_error()
+                    || status == StatusCode::REQUEST_TIMEOUT
+                    || status == StatusCode::TOO_MANY_REQUESTS =>
+            {
+                return Err(error).context(Interrupted);
+            }
+            response => response.with_context(|| format!("download {}", model.name))?,
+        };
+        if let Some(length) = response.content_length() {
+            let bytes = *part.bytes.get_or_insert(length);
+            anyhow::ensure!(part.received + length == bytes, "the file has another size");
+        }
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "download cancelled");
+            let chunk = chunk.context(Interrupted)?;
+            let received = part.received + chunk.len() as u64;
+            anyhow::ensure!(
+                part.bytes.is_none_or(|bytes| received <= bytes),
+                "the file is larger than it should be"
+            );
+            part.file.write_all(&chunk)?;
+            part.hasher.update(&chunk);
+            part.received = received;
+            if let Some(download) = self
+                .downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(model.id)
+            {
+                download.progress = progress(model, part.before.0 + received);
+            }
+            self.changes.tell();
+        }
+        if part.bytes.is_some_and(|bytes| part.received < bytes) {
+            return Err(anyhow::anyhow!("the download was incomplete").context(Interrupted));
+        }
+        Ok(())
+    }
+
     /// Removes a model's file or folder, and stops its download if one is
     /// running. The caller unloads the model first.
     pub fn remove(&self, id: &str) -> Result<(), ServerError> {
@@ -817,6 +1033,9 @@ impl Library {
         let downloads = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(download) = downloads.get(model.id) {
             download.cancelled.store(true, Ordering::Relaxed);
+            download.cancel.notify_one();
+        } else {
+            let _ = model.storage.remove(&self.partial(&model));
         }
         if is_custom(id) {
             self.custom.remove(id)?;
@@ -841,6 +1060,11 @@ impl Library {
     }
 }
 
+/// How far a download of `model` is that has `received` bytes.
+fn progress(model: &ModelFile, received: u64) -> f64 {
+    (received as f64 / model.bytes as f64).clamp(0.0, 0.99)
+}
+
 fn unknown(id: &str) -> ServerError {
     ServerError::new(Problem::UnknownModel, format!("no model is named {id:?}"))
 }
@@ -863,7 +1087,7 @@ mod tests {
             "fluid-speech-mini-q4k.gguf",
             "fluid-speech-mini-q4k.gguf.device",
             "s1-asr-cleanup-v1.0-Q4_K_M.gguf",
-            "Emberon-2-Q4_K_M.gguf.partial",
+            "s1-asr-cleanup-v1.0-Q4_K_M.gguf.partial",
         ]) {
             std::fs::write(models.join(file), b"model").unwrap();
         }
@@ -874,6 +1098,314 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, kept);
+    }
+
+    /// What a [`Host`] does with one request.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        /// Sends what is asked for, and drops the connection after so many bytes.
+        Drop(usize),
+        /// Sends the whole file, whatever part was asked for.
+        Whole,
+        /// Sends the part asked for, and calls it another one.
+        WrongRange,
+        Status(u16),
+        /// Never answers.
+        Stall,
+    }
+
+    /// A file host on this computer that has `file`, and does with each
+    /// request what `replies` says next; then it sends what is asked for.
+    struct Host {
+        url: String,
+        /// The first byte each request asked for.
+        asked: Arc<Mutex<Vec<usize>>>,
+    }
+
+    async fn host(file: Vec<u8>, replies: impl IntoIterator<Item = Reply>) -> Host {
+        use axum::body::{Body, Bytes};
+        use axum::http::{header, HeaderMap, Response};
+
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let replies = Arc::new(Mutex::new(
+            replies.into_iter().collect::<Vec<_>>().into_iter(),
+        ));
+        let answer = move |headers: HeaderMap| {
+            let from = headers.get(header::RANGE).map_or(0, |range| {
+                let range = range.to_str().unwrap().strip_prefix("bytes=").unwrap();
+                range.strip_suffix('-').unwrap().parse().unwrap()
+            });
+            log.lock().unwrap().push(from);
+            let reply = replies.lock().unwrap().next();
+            let file = file.clone();
+            async move {
+                let part = |from: usize, named: usize| {
+                    let response =
+                        Response::builder().header(header::CONTENT_LENGTH, file.len() - from);
+                    if named == 0 {
+                        return response;
+                    }
+                    let range = format!("bytes {named}-{}/{}", file.len() - 1, file.len());
+                    response.status(206).header(header::CONTENT_RANGE, range)
+                };
+                let rest = |from: usize| Body::from(file[from..].to_vec());
+                match reply {
+                    _ if from >= file.len() => Response::builder().status(416).body(Body::empty()),
+                    None => part(from, from).body(rest(from)),
+                    Some(Reply::Whole) => part(0, 0).body(rest(0)),
+                    Some(Reply::WrongRange) => part(from, from + 1).body(rest(from)),
+                    Some(Reply::Status(status)) => {
+                        Response::builder().status(status).body(Body::empty())
+                    }
+                    Some(Reply::Stall) => std::future::pending().await,
+                    Some(Reply::Drop(after)) => {
+                        let sent = Bytes::from(file[from..file.len().min(from + after)].to_vec());
+                        let sent = futures_util::stream::once(async { Ok(sent) });
+                        let dropped = futures_util::stream::once(async {
+                            // Let what was sent arrive first.
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Err(std::io::Error::other("dropped"))
+                        });
+                        part(from, from).body(Body::from_stream(sent.chain(dropped)))
+                    }
+                }
+                .unwrap()
+            }
+        };
+        let app = axum::Router::new().fallback(answer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/model", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Host { url, asked }
+    }
+
+    impl Host {
+        fn asked(&self) -> Vec<usize> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    const FILE: &[u8] = b"0123456789abcdefghij";
+
+    /// A library that retries at once, and a model whose file is [`FILE`].
+    fn downloads(dir: &Path, host: &Host) -> (Arc<Library>, Arc<ModelFile>) {
+        let mut library = Library::new(&Home::at(dir));
+        library.retry_wait = Duration::from_millis(1);
+        std::fs::create_dir_all(&library.directory).unwrap();
+        let mut model = (*library.find("s1_mini").unwrap()).clone();
+        model.url = host.url.clone();
+        model.bytes = FILE.len() as u64;
+        model.sha256 = format!("{:x}", Sha256::digest(FILE));
+        (Arc::new(library), Arc::new(model))
+    }
+
+    /// Starts the download and waits for its end. Whether the model is there.
+    async fn finish(library: &Arc<Library>, model: &Arc<ModelFile>) -> bool {
+        library.start(Arc::clone(model));
+        ended(library).await;
+        let installed = std::fs::read(library.path(model)).ok();
+        assert!(installed.as_deref().is_none_or(|file| file == FILE));
+        installed.is_some()
+    }
+
+    async fn ended(library: &Library) {
+        let end = async {
+            while !library.downloads.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), end)
+            .await
+            .unwrap();
+    }
+
+    /// Downloads [`FILE`] from a host that has `file`, with `left` in the
+    /// partial file. Whether it was installed, where each request started,
+    /// and whether a partial file stays.
+    async fn download(
+        file: &[u8],
+        left: &[u8],
+        replies: impl IntoIterator<Item = Reply>,
+    ) -> (bool, Vec<usize>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(file.to_vec(), replies).await;
+        let (library, model) = downloads(dir.path(), &host);
+        if !left.is_empty() {
+            std::fs::write(library.partial(&model), left).unwrap();
+        }
+        let installed = finish(&library, &model).await;
+        (installed, host.asked(), library.partial(&model).exists())
+    }
+
+    #[tokio::test]
+    async fn a_dropped_download_goes_on_from_where_it_was() {
+        // More drops than fruitless tries: each one brought something.
+        let drops = [Reply::Drop(2); 8];
+        let asked = vec![0, 2, 4, 6, 8, 10, 12, 14, 16];
+        assert_eq!(download(FILE, b"", drops).await, (true, asked, false));
+        // As does one that an earlier server left, whole or not.
+        assert_eq!(download(FILE, &FILE[..7], []).await, (true, vec![7], false));
+        assert_eq!(download(FILE, FILE, []).await, (true, vec![], false));
+    }
+
+    #[tokio::test]
+    async fn a_host_that_does_not_go_on_starts_the_file_over() {
+        use Reply::*;
+        let left = &FILE[..7];
+        assert_eq!(download(FILE, left, [Whole]).await, (true, vec![7], false));
+        for refusal in [WrongRange, Status(416)] {
+            assert_eq!(
+                download(FILE, left, [refusal]).await,
+                (true, vec![7, 0], false)
+            );
+        }
+        // The file there is now shorter than what was left, or another one.
+        assert_eq!(
+            download(b"short", left, []).await,
+            (false, vec![7, 0], false)
+        );
+        assert_eq!(
+            download(b"0123456789ABCDEFGHIJ", left, []).await,
+            (false, vec![7, 0], false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_damaged_partial_file_starts_over_once() {
+        let mut long = FILE.to_vec();
+        long.push(b'!');
+        assert_eq!(
+            download(FILE, b"012X456", []).await,
+            (true, vec![7, 0], false)
+        );
+        assert_eq!(
+            download(FILE, &[b'X'; 20], []).await,
+            (true, vec![0], false)
+        );
+        assert_eq!(download(FILE, &long, []).await, (true, vec![0], false));
+        // A bad file that came in one piece is not asked for again.
+        assert_eq!(
+            download(&[b'X'; 20], b"", []).await,
+            (false, vec![0], false)
+        );
+        assert_eq!(download(&long, b"", []).await, (false, vec![0], false));
+    }
+
+    #[tokio::test]
+    async fn a_download_gives_up_when_nothing_new_comes() {
+        use Reply::*;
+        for status in [404, 403] {
+            let gone = download(FILE, &FILE[..7], [Status(status)]).await;
+            assert_eq!(gone, (false, vec![7], false));
+        }
+        // What came is kept for the next time.
+        let busy = download(FILE, &FILE[..7], [Status(503); 5]).await;
+        assert_eq!(busy, (false, vec![7; 5], true));
+        let recovers = download(FILE, b"", [Status(503), Status(429), Drop(5), Status(500)]).await;
+        assert_eq!(recovers, (true, vec![0, 0, 0, 5, 5], false));
+        // Bytes that came before are nothing new.
+        let mut replies = vec![Drop(5)];
+        replies.extend([Status(416), Drop(5)].repeat(9));
+        let (installed, asked, _) = download(FILE, b"", replies).await;
+        assert!(!installed && asked.len() == 5, "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_does_not_wait_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // While the host is silent, then during the wait for another try.
+        let host = host(FILE.to_vec(), [Reply::Stall, Reply::Status(503)]).await;
+        let (library, model) = downloads(dir.path(), &host);
+        let mut library = Arc::into_inner(library).unwrap();
+        library.retry_wait = Duration::from_secs(60);
+        let library = Arc::new(library);
+        for tries in 1..=2 {
+            std::fs::write(library.partial(&model), &FILE[..10]).unwrap();
+            library.start(Arc::clone(&model));
+            // How far it was shows at once, and a second start changes nothing.
+            library.start(Arc::clone(&model));
+            let progress = library.downloads.lock().unwrap()[model.id].progress;
+            assert_eq!(progress, 0.5);
+            while host.asked().len() < tries {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let asked = std::time::Instant::now();
+            library.remove(model.id).unwrap();
+            ended(&library).await;
+            assert!(asked.elapsed() < Duration::from_secs(2));
+            assert!(!library.partial(&model).exists() && !library.path(&model).exists());
+        }
+        assert_eq!(host.asked(), [10, 10]);
+        // With no download running, a removal takes what one left.
+        std::fs::write(library.partial(&model), b"left").unwrap();
+        library.remove(model.id).unwrap();
+        assert!(!library.partial(&model).exists());
+    }
+
+    #[tokio::test]
+    async fn two_programs_do_not_share_a_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(FILE.to_vec(), []).await;
+        let (library, model) = downloads(dir.path(), &host);
+        let partial = library.partial(&model);
+        std::fs::write(&partial, &FILE[..7]).unwrap();
+        let other = std::fs::File::open(&partial).unwrap();
+        other.lock().unwrap();
+        assert!(!finish(&library, &model).await);
+        assert!(host.asked().is_empty());
+        other.unlock().unwrap();
+        assert_eq!(std::fs::read(&partial).unwrap(), &FILE[..7]);
+        assert!(finish(&library, &model).await);
+    }
+
+    #[tokio::test]
+    async fn a_folders_files_go_on_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host(FILE.to_vec(), [Reply::Drop(5), Reply::Drop(5)]).await;
+        let (library, model) = downloads(dir.path(), &host);
+        let mut folder = (*model).clone();
+        folder.storage = Storage::Folder;
+        folder.bytes = 24 * FILE.len() as u64;
+        folder.sha256 = format!("{:x}", Sha256::digest(FILE.repeat(24)));
+        let folder = Arc::new(folder);
+        // Of a folder left by an earlier server, no file is known to be whole.
+        std::fs::create_dir_all(library.partial(&folder).join("old")).unwrap();
+        library.start(Arc::clone(&folder));
+        ended(&library).await;
+        assert!(library
+            .path(&folder)
+            .join("Encoder.mlmodelc/model.mil")
+            .is_file());
+        assert!(!library.path(&folder).join("old").exists());
+        assert_eq!(host.asked()[..4], [0, 5, 10, 0]);
+        assert_eq!(host.asked().len(), 26);
+    }
+
+    #[test]
+    fn a_start_keeps_only_downloads_that_can_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::new(&Home::at(dir.path()));
+        std::fs::create_dir_all(&library.directory).unwrap();
+        let [recent, installed, old] = ["s1_mini", "emberon_2", "minidictate_01"]
+            .map(|id| library.model(id, ModelKind::Text).unwrap());
+        for model in [&recent, &installed, &old] {
+            std::fs::write(library.partial(model), b"part").unwrap();
+        }
+        std::fs::write(library.path(&installed), b"model").unwrap();
+        let long_ago = std::time::SystemTime::now() - PARTIAL_KEPT_FOR * 2;
+        let file = std::fs::File::options()
+            .write(true)
+            .open(library.partial(&old));
+        file.unwrap().set_modified(long_ago).unwrap();
+        let unknown = library.directory.join("gone.gguf.partial");
+        std::fs::write(&unknown, b"part").unwrap();
+        library.remove_unlisted();
+        assert!(library.partial(&recent).exists() && library.path(&installed).exists());
+        for gone in [library.partial(&installed), library.partial(&old), unknown] {
+            assert!(!gone.exists(), "{}", gone.display());
+        }
     }
 
     #[test]
