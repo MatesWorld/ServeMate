@@ -35,7 +35,7 @@ export const CONTROL_WIDTH = 172;
     trigger with the popup's own border, and wider for a long name; the
     model's details; and what more the details can show. */
 const LIST = CONTROL_WIDTH - 1;
-const DETAILS = 216;
+const DETAILS = 260;
 const EXTRA = 220;
 /** How long the pointer rests on a model before the details are its own. */
 const REST = 120;

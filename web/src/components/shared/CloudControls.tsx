@@ -89,7 +89,7 @@ const names: Record<string, string> = {
   gemini_api: "Gemini",
 };
 const methods: Record<string, string> = {
-  chatgpt: "Regular",
+  chatgpt: "Subscription",
   codex: "Codex",
   claude_code: "Claude Code",
   antigravity: "Antigravity",
@@ -157,9 +157,10 @@ export function useRoutes(
         select,
         switcher: routes.length > 1 && (
           <Segments
+            byText
             label={name}
             value={provider.id}
-            options={routes.map((p) => [p.id, methods[p.id] ?? "API"])}
+            options={routes.map((p) => [p.id, method(p.id)])}
             change={select}
           />
         ),
@@ -176,12 +177,16 @@ function Segments({
   value,
   change,
   disabled,
+  byText,
 }: {
   label: string;
   options: [string, string][];
   value: string;
   change: (id: string) => void;
   disabled?: string;
+  /** Shares the width by the length of each name, not equally, so a long
+      one such as "Subscription" fits. */
+  byText?: boolean;
 }) {
   return (
     <ToggleGroup
@@ -196,7 +201,7 @@ function Segments({
     >
       {options.map(([id, label]) => (
         <ToggleGroupItem
-          className="min-w-0 px-1 text-xs"
+          className={`min-w-0 px-1 text-xs ${byText ? "flex-auto" : ""}`}
           key={id}
           value={id}
           disabled={disabled === id}
