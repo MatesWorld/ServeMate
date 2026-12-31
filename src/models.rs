@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -565,6 +565,9 @@ struct Part {
     /// The file's size, once it is known.
     bytes: Option<u64>,
     received: u64,
+    /// The most it has had, and since when: a try that starts over brings
+    /// nothing new until it is past that.
+    furthest: (u64, Instant),
     /// Of the files before this one and what this one has received.
     hasher: Sha256,
     /// The bytes and the hash of the files before this one.
@@ -586,6 +589,7 @@ impl Part {
             anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "download cancelled");
             let read = self.file.read(&mut buffer)?;
             if read == 0 {
+                self.furthest = (self.received, Instant::now());
                 return Ok(self);
             }
             self.hasher.update(&buffer[..read]);
@@ -618,6 +622,8 @@ pub struct Library {
     /// The wait before an interrupted download goes on, doubled for each
     /// try that brings nothing new.
     retry_wait: Duration,
+    /// After this long with nothing new, a try that fails is the last.
+    fruitless_time: Duration,
     /// Told when a download starts, moves on or ends, and when a model goes.
     changes: Changes,
 }
@@ -643,6 +649,7 @@ impl Library {
                 .build()
                 .unwrap_or_default(),
             retry_wait: Duration::from_secs(1),
+            fruitless_time: Duration::from_secs(60),
         }
     }
 
@@ -704,6 +711,27 @@ impl Library {
             match removed {
                 Ok(()) => log::info!("Removed {}, which no model uses", path.display()),
                 Err(error) => log::warn!("{} could not be removed: {error}", path.display()),
+            }
+        }
+    }
+
+    /// Removes the partial files of listed models that are too old to go on
+    /// from, and nothing else: a server that is not app-managed keeps
+    /// whatever else is in the models folder.
+    pub fn remove_old_partials(&self) {
+        for model in catalogue().offered() {
+            let partial = self.partial(model);
+            if model.storage != Storage::File || !partial.is_file() || self.can_resume(model) {
+                continue;
+            }
+            // `servemate download` may be going on from it right now.
+            let free = std::fs::File::open(&partial).is_ok_and(|file| file.try_lock().is_ok());
+            if !free {
+                continue;
+            }
+            match std::fs::remove_file(&partial) {
+                Ok(()) => log::info!("Removed {}, an old download", partial.display()),
+                Err(error) => log::warn!("{} could not be removed: {error}", partial.display()),
             }
         }
     }
@@ -915,6 +943,7 @@ impl Library {
                 file,
                 bytes,
                 received: 0,
+                furthest: (0, Instant::now()),
                 hasher: hasher.clone(),
                 before: (received, hasher),
             };
@@ -922,19 +951,21 @@ impl Library {
             let mut part = tokio::task::spawn_blocking(move || part.read_back(&stop)).await??;
             // A complete one too: only its checksum is left to see.
             resumed |= part.received > 0;
-            let mut furthest = part.received;
             let mut fruitless = 0;
             while part.bytes != Some(part.received) {
+                let furthest = part.furthest.0;
                 let Err(error) = self.receive(model, &url, &mut part, cancelled).await else {
                     break;
                 };
                 resumed |= part.received > 0;
-                if part.received > furthest {
-                    furthest = part.received;
+                if part.furthest.0 > furthest {
                     fruitless = 0;
                 }
                 fruitless += 1;
-                if !error.is::<Interrupted>() || fruitless == FRUITLESS_TRIES {
+                if !error.is::<Interrupted>()
+                    || fruitless == FRUITLESS_TRIES
+                    || part.furthest.1.elapsed() >= self.fruitless_time
+                {
                     return Err(error);
                 }
                 tokio::time::sleep(self.retry_wait * 2u32.pow(fruitless - 1)).await;
@@ -1010,6 +1041,9 @@ impl Library {
             part.file.write_all(&chunk)?;
             part.hasher.update(&chunk);
             part.received = received;
+            if received > part.furthest.0 {
+                part.furthest = (received, Instant::now());
+            }
             if let Some(download) = self
                 .downloads
                 .lock()
@@ -1309,6 +1343,60 @@ mod tests {
         replies.extend([Status(416), Drop(5)].repeat(9));
         let (installed, asked, _) = download(FILE, b"", replies).await;
         assert!(!installed && asked.len() == 5, "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_silent_host_is_given_up_on_sooner_than_one_that_sends() {
+        let dir = tempfile::tempdir().unwrap();
+        let silent = host(FILE.to_vec(), [Reply::Stall; 5]).await;
+        let (library, model) = downloads(dir.path(), &silent);
+        let mut library = Arc::into_inner(library).unwrap();
+        library.http = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        library.fruitless_time = Duration::from_millis(120);
+        let library = Arc::new(library);
+        std::fs::write(library.partial(&model), &FILE[..7]).unwrap();
+        assert!(!finish(&library, &model).await);
+        assert!(silent.asked().len() < FRUITLESS_TRIES as usize);
+        assert!(library.partial(&model).exists());
+
+        // Longer than that in all, but never that long with nothing new.
+        let dir = tempfile::tempdir().unwrap();
+        let slow = host(FILE.to_vec(), [Reply::Drop(2); 8]).await;
+        let (library, model) = downloads(dir.path(), &slow);
+        let mut library = Arc::into_inner(library).unwrap();
+        library.retry_wait = Duration::from_millis(150);
+        library.fruitless_time = Duration::from_secs(1);
+        let started = Instant::now();
+        assert!(finish(&Arc::new(library), &model).await);
+        assert!(started.elapsed() > Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_standalone_start_removes_only_old_partial_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::new(&Home::at(dir.path()));
+        std::fs::create_dir_all(&library.directory).unwrap();
+        let [recent, old, busy] = ["s1_mini", "emberon_2", "minidictate_01"]
+            .map(|id| library.partial(&library.model(id, ModelKind::Text).unwrap()));
+        let model = library.path(&library.model("qwen3_asr", ModelKind::Speech).unwrap());
+        let others = ["mine.gguf.partial", "mine.gguf"].map(|name| library.directory.join(name));
+        let long_ago = std::time::SystemTime::now() - PARTIAL_KEPT_FOR * 2;
+        for path in [&recent, &old, &busy, &model].into_iter().chain(&others) {
+            let file = std::fs::File::create(path).unwrap();
+            if path != &recent {
+                file.set_modified(long_ago).unwrap();
+            }
+        }
+        let download = std::fs::File::open(&busy).unwrap();
+        download.lock().unwrap();
+        library.remove_old_partials();
+        assert!(!old.exists());
+        for kept in [&recent, &busy, &model].into_iter().chain(&others) {
+            assert!(kept.exists(), "{}", kept.display());
+        }
     }
 
     #[tokio::test]

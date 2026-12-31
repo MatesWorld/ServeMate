@@ -220,6 +220,8 @@ async fn serve(settings: Arc<Settings>, port: Option<u16>, for_parent: bool) -> 
     if models::app_managed() {
         server.library.remove_unlisted();
         server.library.follow_cohere_context();
+    } else {
+        server.library.remove_old_partials();
     }
     catalogue_updates::follow(Arc::clone(&server));
     let door = network::open(Arc::clone(&server), port.unwrap_or(config.port)).await?;
