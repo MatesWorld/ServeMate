@@ -4,9 +4,10 @@
 //! The graphics card is only sometimes faster: discrete ones win clearly, weak
 //! integrated ones often lose (an Intel UHD 630 ran Parakeet 4x slower than
 //! its own laptop's processor). So a model's first load times a few fixed
-//! clips on both and saves the winner in a file beside the model. Removing the
-//! model removes that file, so a model that is downloaded again is tested
-//! again.
+//! clips on both and saves the winner in a file beside the model. A graphics
+//! card that no processor could beat wins without the processor's turn.
+//! Removing the model removes that file, so a model that is downloaded again
+//! is tested again.
 
 use std::io::Cursor;
 use std::path::Path;
@@ -32,9 +33,10 @@ enum Choice {
 }
 
 /// A faulty graphics driver can stop the whole program instead of failing, and
-/// a graphics card without room for the model fails to load it. Two unfinished
-/// tests in a row settle on the processor; one is retried, as the server may
-/// have been stopped mid-test or the graphics card been busy.
+/// a graphics card without room for the model fails to load it, or fails or
+/// runs out of time mid-test. Two unfinished tests in a row settle on the
+/// processor; one is retried, as the server may have been stopped mid-test or
+/// the graphics card been busy.
 const MAX_UNFINISHED_TESTS: u8 = 2;
 
 impl Choice {
@@ -60,12 +62,13 @@ impl Choice {
 }
 
 /// Loads a model on the faster device for this computer: tests both once, and
-/// reuses the choice saved in `choice_file` after. `open` loads the model on a
+/// reuses the choice saved in `choice_file` after. `listed` is a model from
+/// the catalogue, not one the user imported. `open` loads the model on a
 /// device; `decode` transcribes a clip with what `open` loaded.
 pub fn load<E>(
     choice_file: &Path,
     gpu_available: bool,
-    verify_english: bool,
+    listed: bool,
     open: impl Fn(Device) -> Result<E>,
     decode: impl Fn(&mut E, &[f32]) -> Result<String>,
 ) -> Result<E> {
@@ -79,10 +82,8 @@ pub fn load<E>(
             write_choice(choice_file, Choice::Device(Device::Cpu));
             open(Device::Cpu)
         }
-        Some(Choice::Testing { attempts }) => {
-            test(choice_file, attempts + 1, verify_english, open, decode)
-        }
-        None => test(choice_file, 1, verify_english, open, decode),
+        Some(Choice::Testing { attempts }) => test(choice_file, attempts + 1, listed, open, decode),
+        None => test(choice_file, 1, listed, open, decode),
     }
 }
 
@@ -101,51 +102,55 @@ fn open_with_fallback<E>(open: &impl Fn(Device) -> Result<E>, device: Device) ->
 
 /// Times both devices on the same clips and saves the winner. The model loads
 /// on one after the other, so only one copy is in memory at a time; when the
-/// graphics card wins it is loaded once more, only on this first run.
+/// graphics card wins such a comparison it is loaded once more, only on this
+/// first run.
 fn test<E>(
     choice_file: &Path,
     attempts: u8,
-    verify_english: bool,
+    listed: bool,
     open: impl Fn(Device) -> Result<E>,
     decode: impl Fn(&mut E, &[f32]) -> Result<String>,
 ) -> Result<E> {
     log::info!("timing speech on the processor and the graphics card (once per model)");
     write_choice(choice_file, Choice::Testing { attempts });
 
-    let gpu_time = match open(Device::Gpu) {
-        Ok(mut gpu) => match measure(verify_english, |samples| decode(&mut gpu, samples)) {
-            Ok(times) => Some(times),
-            Err(error) => {
-                log::warn!(
-                    "the graphics card could not be timed; choosing the processor: {error:#}"
-                );
-                None
+    let timed = open(Device::Gpu).and_then(|mut gpu| {
+        let times = measure(listed, |samples| decode(&mut gpu, samples))?;
+        Ok((gpu, times))
+    });
+    let gpu_time = match timed {
+        Ok((gpu, times)) => {
+            if listed && times[2] < UNBEATABLE {
+                log::info!("the graphics card needs no comparison: medians {times:?} -> gpu");
+                write_choice(choice_file, Choice::Device(Device::Gpu));
+                return Ok(gpu);
             }
-        },
+            // Free the graphics card's copy before the processor loads its own.
+            drop(gpu);
+            times
+        }
         // Possibly temporary, such as another model holding the graphics
-        // card's memory: use the processor now. The unfinished mark stays, so
-        // the next load tests again, up to the limit for unfinished tests.
+        // card's memory, or a driver that prepares its shaders for longer than
+        // the test may take: use the processor now. The unfinished mark stays,
+        // so the next load tests again, up to the limit for unfinished tests.
         Err(error) => {
-            log::warn!("the speech model did not load on the graphics card; using the processor this time: {error:#}");
+            log::warn!(
+                "the graphics card could not be timed; using the processor this time: {error:#}"
+            );
             return open(Device::Cpu);
         }
     };
 
     let mut cpu = match open(Device::Cpu) {
         Ok(cpu) => cpu,
-        Err(error) if gpu_time.is_some() => {
+        Err(error) => {
             log::warn!("the speech model did not load on the processor; choosing the graphics card: {error:#}");
             let gpu = open(Device::Gpu)?;
             write_choice(choice_file, Choice::Device(Device::Gpu));
             return Ok(gpu);
         }
-        Err(error) => return Err(error),
     };
-    let Some(gpu_time) = gpu_time else {
-        write_choice(choice_file, Choice::Device(Device::Cpu));
-        return Ok(cpu);
-    };
-    let use_gpu = match measure(verify_english, |samples| decode(&mut cpu, samples)) {
+    let use_gpu = match measure(listed, |samples| decode(&mut cpu, samples)) {
         Ok(cpu_time) => {
             let use_gpu = gpu_wins(&cpu_time, &gpu_time);
             log::info!(
@@ -199,6 +204,12 @@ fn write_choice(choice_file: &Path, choice: Choice) {
 
 const REPEATS: usize = 3;
 const SPEEDUP_REQUIRED: f64 = 1.15;
+/// A graphics card that transcribes the longest clip (12.5 s) in less wins
+/// without a comparison. The fastest processor measured, a Ryzen 7 9800X3D,
+/// needs 288 ms for the lightest listed model, which loses to 250 ms by
+/// `SPEEDUP_REQUIRED`; `speech.rs` uses at most 8 threads, so more cores do not
+/// help. Imported models can be far lighter, so they always get the comparison.
+const UNBEATABLE: Duration = Duration::from_millis(250);
 /// Stops between decodes when this computer is too busy or too slow for a
 /// useful comparison.
 const MEASUREMENT_BUDGET: Duration = Duration::from_secs(20);
@@ -306,54 +317,150 @@ fn gpu_wins(cpu: &[Duration; 3], gpu: &[Duration; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
-    /// Loads a fake model, whose graphics card (when `gpu_loads`) transcribes
-    /// the clips faster than its processor. Returns the device it ended on.
-    fn run(choice_file: &Path, gpu_loads: bool) -> Result<Device> {
-        load(
-            choice_file,
-            true,
-            true,
-            |device| {
-                if device == Device::Gpu && !gpu_loads {
-                    anyhow::bail!("out of video memory");
-                }
-                Ok(device)
-            },
-            |device, samples| {
-                let ms = match device {
-                    Device::Gpu => 1,
-                    Device::Cpu => samples.len() as u64 / 1600,
-                };
-                std::thread::sleep(Duration::from_millis(ms));
-                Ok(match samples.len() {
-                    0..48_000 => "where is my brother now",
-                    48_000..112_000 => "the apostle of the middle classes gospel",
-                    _ => "christmas and roast beef come to mind",
-                }
-                .into())
-            },
-        )
+    /// A computer with a graphics card, and the devices a fake model was
+    /// loaded on. Its processor takes 125 ms for the longest clip.
+    struct Computer {
+        card_loads: bool,
+        card_decodes: bool,
+        /// How long the graphics card takes for each clip.
+        card: Duration,
+        listed: bool,
+        opened: RefCell<Vec<Device>>,
+    }
+
+    const GOOD_CARD: Computer = Computer {
+        card_loads: true,
+        card_decodes: true,
+        card: Duration::from_millis(1),
+        listed: true,
+        opened: RefCell::new(Vec::new()),
+    };
+
+    impl Computer {
+        /// Loads the model, and returns the device it ended on.
+        fn load(&self, choice_file: &Path) -> Device {
+            let loaded = Rc::new(());
+            let (device, _) = load(
+                choice_file,
+                true,
+                self.listed,
+                |device| {
+                    assert_eq!(Rc::strong_count(&loaded), 1, "two copies in memory");
+                    self.opened.borrow_mut().push(device);
+                    ensure!(
+                        device == Device::Cpu || self.card_loads,
+                        "out of video memory"
+                    );
+                    Ok((device, Rc::clone(&loaded)))
+                },
+                |(device, _), samples| {
+                    ensure!(*device == Device::Cpu || self.card_decodes, "device lost");
+                    std::thread::sleep(match device {
+                        Device::Gpu => self.card,
+                        Device::Cpu => Duration::from_millis(samples.len() as u64 / 1600),
+                    });
+                    Ok(match samples.len() {
+                        0..48_000 => "where is my brother now",
+                        48_000..112_000 => "the apostle of the middle classes gospel",
+                        _ => "christmas and roast beef come to mind",
+                    }
+                    .into())
+                },
+            )
+            .unwrap();
+            device
+        }
+    }
+
+    /// Loads the model on a good graphics card, or one that fails to load it.
+    fn run(choice_file: &Path, card_loads: bool) -> Device {
+        Computer {
+            card_loads,
+            ..GOOD_CARD
+        }
+        .load(choice_file)
+    }
+
+    #[test]
+    fn a_fast_graphics_card_wins_without_the_processor() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("a.device");
+        let computer = GOOD_CARD;
+        assert_eq!(computer.load(&file), Device::Gpu);
+        assert_eq!(*computer.opened.borrow(), [Device::Gpu]);
+        assert_eq!(read_choice(&file), Some(Choice::Device(Device::Gpu)));
+    }
+
+    #[test]
+    fn a_slow_graphics_card_or_an_imported_model_gets_the_comparison() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("a.device");
+        let computer = Computer {
+            card: UNBEATABLE,
+            ..GOOD_CARD
+        };
+        assert_eq!(computer.load(&file), Device::Cpu);
+        assert_eq!(*computer.opened.borrow(), [Device::Gpu, Device::Cpu]);
+        assert_eq!(read_choice(&file), Some(Choice::Device(Device::Cpu)));
+
+        let file = directory.path().join("b.device");
+        let computer = Computer {
+            listed: false,
+            ..GOOD_CARD
+        };
+        assert_eq!(computer.load(&file), Device::Gpu);
+        assert_eq!(
+            *computer.opened.borrow(),
+            [Device::Gpu, Device::Cpu, Device::Gpu]
+        );
+    }
+
+    #[test]
+    fn a_graphics_card_that_fails_mid_test_is_tried_twice_and_never_again() {
+        let failing = || Computer {
+            card_decodes: false,
+            ..GOOD_CARD
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("a.device");
+        assert_eq!(failing().load(&file), Device::Cpu);
+        assert_eq!(read_choice(&file), Some(Choice::Testing { attempts: 1 }));
+        assert_eq!(failing().load(&file), Device::Cpu);
+        for _ in 0..2 {
+            let computer = failing();
+            assert_eq!(computer.load(&file), Device::Cpu);
+            assert_eq!(*computer.opened.borrow(), [Device::Cpu]);
+            assert_eq!(read_choice(&file), Some(Choice::Device(Device::Cpu)));
+        }
+
+        // One failure is not the final answer.
+        let file = directory.path().join("b.device");
+        assert_eq!(failing().load(&file), Device::Cpu);
+        assert_eq!(GOOD_CARD.load(&file), Device::Gpu);
+        assert_eq!(read_choice(&file), Some(Choice::Device(Device::Gpu)));
     }
 
     #[test]
     fn a_failed_graphics_card_load_is_retried_once_before_settling_on_the_processor() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("a.device");
-        assert_eq!(run(&file, false).unwrap(), Device::Cpu);
+        assert_eq!(run(&file, false), Device::Cpu);
         assert_eq!(read_choice(&file), Some(Choice::Testing { attempts: 1 }));
-        assert_eq!(run(&file, false).unwrap(), Device::Cpu);
+        assert_eq!(run(&file, false), Device::Cpu);
         // Two unfinished tests: the processor, even now that the card loads.
-        assert_eq!(run(&file, true).unwrap(), Device::Cpu);
+        assert_eq!(run(&file, true), Device::Cpu);
         assert_eq!(read_choice(&file), Some(Choice::Device(Device::Cpu)));
 
         let file = directory.path().join("b.device");
-        assert_eq!(run(&file, false).unwrap(), Device::Cpu);
-        assert_eq!(run(&file, true).unwrap(), Device::Gpu);
+        assert_eq!(run(&file, false), Device::Cpu);
+        assert_eq!(run(&file, true), Device::Gpu);
         assert_eq!(read_choice(&file), Some(Choice::Device(Device::Gpu)));
         // A saved graphics card choice that fails to load falls back for
         // that load only.
-        assert_eq!(run(&file, false).unwrap(), Device::Cpu);
+        assert_eq!(run(&file, false), Device::Cpu);
         assert_eq!(read_choice(&file), Some(Choice::Device(Device::Gpu)));
     }
 
