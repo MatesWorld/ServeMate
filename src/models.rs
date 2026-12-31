@@ -654,6 +654,18 @@ impl Library {
         }
     }
 
+    /// Puts something at a speech model's place, so it counts as downloaded.
+    #[cfg(test)]
+    pub fn pretend_installed(&self, id: &str) {
+        let model = self.model(id, ModelKind::Speech).unwrap();
+        let path = self.path(&model);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match model.storage {
+            Storage::File => std::fs::write(path, b"model").unwrap(),
+            Storage::Folder => std::fs::create_dir(path).unwrap(),
+        }
+    }
+
     fn path(&self, model: &ModelFile) -> PathBuf {
         if is_custom(model.id) {
             return self.custom.path(model.id);

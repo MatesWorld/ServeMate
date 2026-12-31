@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::apps::{App, Apps};
 use crate::changes::Changes;
+use crate::cloud::Route;
 use crate::config::{CleanupChoice, Config, Settings};
 use crate::devices::{Device, Devices, CODE_LIFETIME};
 use crate::http::API_VERSION;
@@ -483,6 +484,33 @@ impl Server {
     /// cannot be reached must not hold the status back. The asking goes on,
     /// and tells the status streams when it is done.
     pub async fn known_providers(self: &Arc<Self>) -> Vec<ProviderStatus> {
+        self.known_or_asked(true).await
+    }
+
+    /// The same for a status stream, which does not wait where dictation
+    /// needs none of them: an app loads the speech model once it has the
+    /// first status.
+    pub async fn streamed_providers(self: &Arc<Self>) -> Vec<ProviderStatus> {
+        self.known_or_asked(!self.dictates_here()).await
+    }
+
+    /// Whether dictation runs on this computer alone, with its speech model
+    /// downloaded. Any other first status waits for the providers, or it
+    /// would show the one in use as not ready.
+    fn dictates_here(&self) -> bool {
+        let config = self.settings.get();
+        matches!(config.cloud.speech, None | Some(Route::Local))
+            && config
+                .cleanup
+                .is_none_or(|choice| choice.provider == local::ID)
+            && config.speech_model.is_some_and(|id| {
+                self.library
+                    .model(&id, ModelKind::Speech)
+                    .is_ok_and(|model| self.library.installed(&model).is_ok())
+            })
+    }
+
+    async fn known_or_asked(self: &Arc<Self>, wait: bool) -> Vec<ProviderStatus> {
         let known = self
             .providers
             .lock()
@@ -508,6 +536,9 @@ impl Server {
         // A task of its own: the wait may end, but a provider that is
         // renewing its sign-in must finish that.
         let asking = tokio::spawn(async move { server.ask_providers().await });
+        if !wait {
+            return Vec::new();
+        }
         match tokio::time::timeout(FIRST_ASK, asking).await {
             Ok(Ok(asked)) => asked,
             _ => Vec::new(),
@@ -1005,6 +1036,49 @@ mod tests {
         };
         let refused = server.text.generate(antigravity::ID, request).await;
         assert_eq!(refused.unwrap_err().problem, Problem::BadRequest);
+    }
+
+    #[tokio::test]
+    async fn only_dictation_on_this_computer_skips_the_wait_for_the_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::new(Arc::new(Settings::open(Home::at(dir.path())).unwrap()));
+        let dictates_here = |speech: Option<&str>, route, cleanup: Option<&str>| {
+            server
+                .settings
+                .update(|config| {
+                    config.speech_model = speech.map(Into::into);
+                    config.cloud.speech = route;
+                    config.cleanup = cleanup.map(|provider| CleanupChoice {
+                        provider: provider.into(),
+                        model: None,
+                    });
+                })
+                .unwrap();
+            server.dictates_here()
+        };
+        let speech = catalogue().speech_default.model.as_str();
+        // Not downloaded yet: the app has nothing to load.
+        assert!(!dictates_here(Some(speech), None, Some(local::ID)));
+        server.library.pretend_installed(speech);
+        assert!(!dictates_here(None, None, Some(local::ID)));
+        for route in [None, Some(Route::Local)] {
+            assert!(dictates_here(Some(speech), route, None));
+            assert!(dictates_here(Some(speech), route, Some(local::ID)));
+            for provider in [chatgpt::ID, codex::ID, claude_code::ID, antigravity::ID]
+                .into_iter()
+                .chain(crate::cloud::APIS)
+            {
+                assert!(!dictates_here(Some(speech), route, Some(provider)));
+            }
+        }
+        for route in [
+            Route::Codex,
+            Route::Antigravity,
+            Route::OpenaiApi,
+            Route::GeminiApi,
+        ] {
+            assert!(!dictates_here(Some(speech), Some(route), Some(local::ID)));
+        }
     }
 
     #[tokio::test]
