@@ -740,7 +740,9 @@ impl Library {
     /// downloading it.
     fn remove_partial(&self, model: &ModelFile) {
         let partial = self.partial(model);
-        if std::fs::File::open(&partial).is_ok_and(|file| claim(&file).is_ok()) {
+        // Windows opens no folder, and has no folder models to share.
+        let in_use = std::fs::File::open(&partial).is_ok_and(|file| claim(&file).is_err());
+        if !in_use {
             let _ = model.storage.remove(&partial);
         }
     }
