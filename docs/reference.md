@@ -82,7 +82,7 @@ The sample prints `Where is my brother now?` on Windows. Punctuation may vary.
 
 The settings page can install Claude Code or Antigravity for you. ServeMate runs the maker's official installer on the server's computer (`irm https://claude.ai/install.ps1 | iex` on Windows, `curl -fsSL https://claude.ai/install.sh | bash` elsewhere, and the same at `antigravity.google/cli` for Antigravity).
 
-**Local models.** On Windows and Linux, the first time a speech model loads, the server times it on the processor and on the graphics card, and keeps the faster one.
+**Local models.** On Windows and Linux, the first time a speech model loads, the server times it on the graphics card and the processor, and keeps the faster one. A graphics card that is clearly fast enough is kept without timing the processor.
 
 ## Other devices
 
