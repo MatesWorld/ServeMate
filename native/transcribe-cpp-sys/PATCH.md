@@ -64,13 +64,21 @@ Taken unchanged from that rev:
 
 Adapted: `src/arch/parakeet/model.cpp` has that commit's changes, without the
 fork's debug dumps of its own pre-Conformer block (ours is above).
-`tests/CMakeLists.txt` is ours and builds only that test; Cargo never builds it:
+`tests/CMakeLists.txt` is ours and builds only that test and the one below;
+Cargo never builds them:
 
 ```sh
 cmake -S . -B build -DTRANSCRIBE_BUILD_EXAMPLES=OFF
-cmake --build build --target transcribe_parakeet_vocabulary_unit
+cmake --build build --target transcribe_parakeet_vocabulary_unit transcribe_tokenizer_sentencepiece_unit
 ctest --test-dir build
 ```
+
+Tokenizer change (`src/transcribe-tokenizer.cpp`), ours: each vocabulary term is
+encoded on every request, and `encode_sentencepiece_bpe` rebuilt a lookup of all
+the model's pieces each time (0.4-0.7 ms a term for Fluid Speech Pro). Over the
+whole vocabulary it now uses the lookup made by `load()`; a range of ids
+(Canary's languages) still builds its own. The ids are the same, which
+`tests/tokenizer_sentencepiece_unit.cpp` checks.
 
 The `transcribe-cpp` crate stays crates.io 0.6.0: its `RunOptions::vocabulary`
 reaches this code, with the default boost. The extension's other options
