@@ -25,7 +25,6 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
-use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::LlamaStateSeqFlags;
 use serde::{Deserialize, Serialize};
@@ -803,14 +802,12 @@ fn generate<'a>(
     let common = session.held.len();
     let batch_tokens = draft_batch_tokens(backend, model);
     let mut drafter = Drafter::new(source, &prompt);
-    let mut sampler = LlamaSampler::greedy();
     // Tokens the model chose that the reply has not taken yet. Only the last
     // of them is not held.
     let mut chosen = read_and_check(
         backend,
         model,
         session,
-        &mut sampler,
         &mut drafter,
         &prompt[common..],
         batch_tokens,
@@ -826,15 +823,7 @@ fn generate<'a>(
                 break Finish::Context;
             }
             let latest = [drafter.last()];
-            chosen = read_and_check(
-                backend,
-                model,
-                session,
-                &mut sampler,
-                &mut drafter,
-                &latest,
-                batch_tokens,
-            )?;
+            chosen = read_and_check(backend, model, session, &mut drafter, &latest, batch_tokens)?;
         }
         let token = chosen.pop_front().expect("a step chooses a token");
         if vocab.is_eog(token) {
@@ -869,7 +858,6 @@ fn read_and_check<'a>(
     backend: &LlamaBackend,
     model: &'a LlamaModel,
     session: &mut Session<'a>,
-    sampler: &mut LlamaSampler,
     drafter: &mut Drafter,
     pending: &[LlamaToken],
     batch_tokens: usize,
@@ -906,7 +894,7 @@ fn read_and_check<'a>(
     let mut chosen = VecDeque::with_capacity(draft.len() + 1);
     loop {
         let index = (last_batch - 1 + chosen.len()) as i32;
-        let next = sampler.sample(session.context(), index);
+        let next = likeliest(session.context().get_logits_ith(index));
         chosen.push_back(next);
         if draft.get(chosen.len() - 1) != Some(&next) {
             break;
@@ -922,6 +910,28 @@ fn read_and_check<'a>(
         }
     }
     Ok(chosen)
+}
+
+/// The token with the highest score, exactly as llama.cpp's greedy sampler
+/// picks it, without the list of every token it builds for each choice. Equal
+/// scores go to the first token. A score that is not a number never wins,
+/// unless it is the first one, which nothing then beats.
+fn likeliest(scores: &[f32]) -> LlamaToken {
+    // Separate lanes let the compiler compare many scores at once.
+    let mut lanes = [scores[0]; 16];
+    let chunks = scores.chunks_exact(lanes.len());
+    let rest = chunks.remainder();
+    for chunk in chunks {
+        for (lane, &score) in lanes.iter_mut().zip(chunk) {
+            *lane = if score > *lane { score } else { *lane };
+        }
+    }
+    let highest = lanes
+        .iter()
+        .chain(rest)
+        .fold(scores[0], |a, &b| if b > a { b } else { a });
+    let first = scores.iter().position(|&score| score == highest);
+    LlamaToken(first.unwrap_or(0) as i32)
 }
 
 /// Drafts a reply from the text it is expected to copy: the tokens that
@@ -1033,6 +1043,35 @@ mod tests {
         assert_eq!(reply_start("new", "", "<think>\n"), closed);
         assert_eq!(reply_start("qwen3moe", "", closed), closed);
         assert_eq!(reply_start("lfm2", "preserve_thinking <think>", ""), "");
+    }
+
+    #[test]
+    fn the_likeliest_token_is_the_one_a_greedy_sampler_picks() {
+        // llama.cpp's own loop.
+        let greedy = |scores: &[f32]| {
+            (1..scores.len()).fold(0, |best, i| if scores[i] > scores[best] { i } else { best })
+        };
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        let odd = [nan, inf, -inf, 0.0, -0.0, f32::MIN, f32::MAX, 1.0];
+        // Every place in the first lanes, the later ones and the rest.
+        for length in 1..=40 {
+            for low in odd {
+                for high in odd {
+                    for first in 0..length {
+                        for second in first..length {
+                            let mut scores = vec![low; length];
+                            scores[first] = high;
+                            scores[second] = high;
+                            let picked = likeliest(&scores).0 as usize;
+                            assert_eq!(picked, greedy(&scores), "{scores:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(likeliest(&[1.0, 3.0, nan, 3.0]).0, 1);
+        assert_eq!(likeliest(&[nan, 3.0, inf]).0, 0);
+        assert_eq!(likeliest(&[-inf; 20]).0, 0);
     }
 
     #[test]
