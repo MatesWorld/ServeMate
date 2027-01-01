@@ -438,7 +438,7 @@ impl Follower {
             // The providers can take a while to say what they are.
             let server = Arc::clone(&self.server);
             let providers = self
-                .unless_disconnected(async move { server.known_providers().await })
+                .unless_disconnected(async move { server.streamed_providers().await })
                 .await?;
             let status =
                 serde_json::to_string(&self.server.status(providers).for_caller(&self.caller))
@@ -2702,6 +2702,67 @@ pub(crate) mod tests {
             .unwrap()
             .starts_with("event: disconnected\n"));
         assert!(next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_first_status_waits_for_the_providers_only_where_dictation_uses_one() {
+        let speech = crate::models::catalogue().speech_default.model.as_str();
+        for (cleanup, paired) in [
+            (local::ID, false),
+            (local::ID, true),
+            (claude_code::ID, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = server(dir.path());
+            server.library.pretend_installed(speech);
+            server
+                .settings
+                .update(|config| {
+                    config.speech_model = Some(speech.into());
+                    config.cleanup = Some(crate::config::CleanupChoice {
+                        provider: cleanup.into(),
+                        model: None,
+                    });
+                })
+                .unwrap();
+            let caller = if paired {
+                Caller::Device(add_device(&server, "Work laptop").await.0)
+            } else {
+                Caller::Owner
+            };
+            let mut follower = Follower {
+                changes: server.changes.follow(),
+                server: Arc::clone(&server),
+                caller,
+                seen: None,
+            };
+            let mut first = Box::pin(follower.next());
+            let at_once = futures_util::poll!(&mut first).is_ready();
+            assert_eq!(at_once, cleanup == local::ID, "{cleanup}");
+            if !at_once {
+                continue;
+            }
+            drop(first);
+            let (_, status) = follower.seen.as_ref().unwrap();
+            let status: serde_json::Value = serde_json::from_str(status).unwrap();
+            assert_eq!(status["speech"], speech);
+            assert_eq!(status["cleanup"]["provider"], cleanup);
+            // Not there yet, rather than shown as missing or signed out.
+            let shown = |status: &serde_json::Value| {
+                let text = status["text"].as_array().unwrap();
+                text.iter()
+                    .any(|provider| provider["id"] == claude_code::ID)
+            };
+            assert!(!shown(&status));
+            // They are asked all the same, and the stream says when they answer.
+            let answered = async {
+                while !shown(&serde_json::from_str(&follower.seen.as_ref().unwrap().1).unwrap()) {
+                    follower.next().await.unwrap();
+                }
+            };
+            let waited = tokio::time::timeout(Duration::from_secs(30), answered).await;
+            assert!(waited.is_ok());
+        }
     }
 
     #[tokio::test]
