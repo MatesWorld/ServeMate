@@ -871,10 +871,10 @@ async fn refusal(response: reqwest::Response) -> TextError {
     let body = response.text().await.unwrap_or_default();
     let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
     let error = parsed.as_ref().and_then(|body| body.get("error"));
-    let code = error
-        .and_then(|error| error.get("code"))
-        .and_then(|code| code.as_str())
-        .unwrap_or_default();
+    if error.is_some_and(|error| crate::problem::model_refused(status.as_u16(), error)) {
+        return TextError::new(Problem::UnknownModel, "Model unavailable");
+    }
+    let code = error.and_then(|e| e["code"].as_str()).unwrap_or_default();
     let detail = error
         .and_then(|error| error.get("message"))
         .or_else(|| parsed.as_ref().and_then(|body| body.get("detail")))
@@ -982,6 +982,15 @@ impl Reply {
                 let error = event
                     .get("response")
                     .and_then(|response| response.get("error"));
+                if self.text.is_empty()
+                    && self.calls.is_empty()
+                    && error.is_some_and(|error| crate::problem::model_refused(0, error))
+                {
+                    return Some(Err(TextError::new(
+                        Problem::UnknownModel,
+                        "Model unavailable",
+                    )));
+                }
                 let code = error
                     .and_then(|error| error.get("code"))
                     .and_then(|code| code.as_str())
@@ -1004,6 +1013,21 @@ impl Reply {
 mod tests {
     use super::*;
     use crate::config::Home;
+
+    #[test]
+    fn a_rejected_model_is_retryable_only_before_any_output() {
+        let event = serde_json::json!({"type":"response.failed","response":{"error":{"code":"model_not_found"}}});
+        let mut reply = Reply::default();
+        assert_eq!(
+            reply.take(&event).unwrap().unwrap_err().problem,
+            Problem::UnknownModel
+        );
+        reply.text.push_str("partial");
+        assert_eq!(
+            reply.take(&event).unwrap().unwrap_err().problem,
+            Problem::Upstream
+        );
+    }
 
     fn provider(dir: &std::path::Path) -> Arc<ChatGpt> {
         Arc::new(ChatGpt::new(Arc::new(

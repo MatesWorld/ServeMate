@@ -441,11 +441,21 @@ async fn send(request: reqwest::RequestBuilder) -> Result<Value> {
     })?;
     match response.status().as_u16() {
         200..=299 => response.json().await.map_err(|_| failed()),
-        401 | 403 => Err(missing()),
+        401 => Err(missing()),
         402 | 429 => Err(ServerError::new(
             Problem::UsageLimit,
             "Check API credits or rate limits",
         )),
+        status @ (400 | 403 | 404 | 503) => {
+            let body = response.json::<Value>().await.unwrap_or_default();
+            if crate::problem::model_refused(status, &body["error"]) {
+                Err(ServerError::new(Problem::UnknownModel, "Model unavailable"))
+            } else if status == 403 {
+                Err(missing())
+            } else {
+                Err(failed())
+            }
+        }
         _ => Err(failed()),
     }
 }
@@ -782,6 +792,34 @@ pub async fn transcribe(settings: &Settings, id: &str, audio: Audio) -> Result<G
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_refusals_are_distinct_from_other_api_errors() {
+        use crate::problem::model_refused;
+        let missing = json!({"code":"model_not_found"});
+        assert!(model_refused(404, &missing));
+        assert!(model_refused(403, &missing));
+        assert!(!model_refused(
+            403,
+            &json!({"code":"insufficient_permissions"})
+        ));
+        assert!(model_refused(400, &json!({"param":"model"})));
+        assert!(model_refused(
+            404,
+            &json!({"type":"not_found_error","message":"model: a"})
+        ));
+        assert!(model_refused(
+            404,
+            &json!({"status":"NOT_FOUND","message":"models/a is not found"})
+        ));
+        assert!(!model_refused(
+            404,
+            &json!({"status":"NOT_FOUND","message":"file missing"})
+        ));
+        assert!(!model_refused(400, &json!({"param":"input"})));
+        assert!(!model_refused(429, &missing));
+        assert!(!model_refused(503, &json!({"code":"overloaded"})));
+    }
+
     #[tokio::test]
     #[ignore = "uses the signed-in user's system credential store with a random server id"]
     async fn keyring_round_trip() {
