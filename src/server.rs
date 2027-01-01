@@ -214,11 +214,13 @@ impl Server {
     /// Starts a ChatGPT sign-in and returns the page to open in a browser on
     /// this computer. The status says when the browser is done.
     pub async fn sign_in_chatgpt(self: &Arc<Self>) -> Result<String, ServerError> {
+        let working = self.changes.work();
         let started = self.text.chatgpt.begin_sign_in().await?;
         let finished = started.finished;
         let server = Arc::clone(self);
         tokio::spawn(async move {
             let _ = finished.await;
+            drop(working);
             server.ask_providers().await;
         });
         Ok(started.url)
@@ -229,6 +231,7 @@ impl Server {
     /// done: with the code the page shows ([`Self::finish_sign_in`]), or by
     /// itself when the browser came back to the program on this computer.
     pub async fn begin_sign_in(self: &Arc<Self>, provider: &str) -> Result<String, ServerError> {
+        let working = self.changes.work();
         let (page, mut ended) = match provider {
             claude_code::ID => self.text.claude_code.begin_sign_in().await?,
             antigravity::ID => self.text.antigravity.begin_sign_in().await?,
@@ -241,7 +244,9 @@ impl Server {
         };
         let server = Arc::clone(self);
         tokio::spawn(async move {
-            if ended.wait_for(|ended| *ended == Some(true)).await.is_ok() {
+            let signed_in = ended.wait_for(|ended| *ended == Some(true)).await.is_ok();
+            drop(working);
+            if signed_in {
                 server.text.claude_code.check_again().await;
                 server.text.antigravity.check_again().await;
                 server.ask_providers().await;
@@ -253,6 +258,7 @@ impl Server {
     /// Finishes a sign-in [`Self::begin_sign_in`] started, with the code its
     /// page showed.
     pub async fn finish_sign_in(&self, provider: &str, code: &str) -> Result<(), ServerError> {
+        let _working = self.changes.work();
         match provider {
             claude_code::ID => self.text.claude_code.finish_sign_in(code).await,
             antigravity::ID => self.text.antigravity.finish_sign_in(code).await,
@@ -639,6 +645,7 @@ impl Server {
             apps: self.apps.list(),
             pairing: self.devices.pairing(),
             pairing_digits: self.devices.pairing_digits(),
+            working: self.changes.working(),
             on_network: self.on_network(),
             instructions: config.instructions,
             own_instructions: instructions::own(),
@@ -768,6 +775,8 @@ pub struct Status {
     /// Whether its six digits can still add a computer: they have one try,
     /// and the pairing link may outlive them.
     pairing_digits: bool,
+    /// Whether a model import or a sign-in runs, which a restart would cut off.
+    working: bool,
     /// Whether other devices can reach the server now.
     on_network: bool,
     /// The cleanup instructions the owner wrote in place of the app's own,
