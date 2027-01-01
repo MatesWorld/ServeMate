@@ -10,7 +10,7 @@ pub enum Problem {
     /// The request itself is wrong.
     BadRequest,
     UnknownProvider,
-    /// No speech model has that id.
+    /// No model has that id, or the provider does not offer it to this account.
     UnknownModel,
     /// The provider's program is not on this computer.
     NotInstalled,
@@ -21,6 +21,23 @@ pub enum Problem {
     Timeout,
     /// The provider failed or refused.
     Upstream,
+}
+
+/// Only an explicit model rejection is safe for a client to retry with
+/// another model. Never infer it from an arbitrary error message or status.
+pub(crate) fn model_refused(status: u16, error: &serde_json::Value) -> bool {
+    if !matches!(status, 0 | 400 | 403 | 404 | 503) {
+        return false;
+    }
+    matches!(
+        error["code"].as_str(),
+        Some("model_not_found" | "model_not_available" | "model_unavailable" | "unsupported_model")
+    ) || (error["param"] == "model" && matches!(status, 0 | 400 | 404))
+        || (status == 404
+            && (error["status"] == "NOT_FOUND" || error["type"] == "not_found_error")
+            && error["message"].as_str().is_some_and(|message| {
+                message.starts_with("model:") || message.starts_with("models/")
+            }))
 }
 
 #[derive(Debug, Clone)]
