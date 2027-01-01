@@ -979,6 +979,7 @@ async fn import(
     if keyed_caller(server, headers) != Some(Caller::Owner) {
         return Err(not_the_owner());
     }
+    let _working = server.changes.work();
     server
         .library
         .import(source, &server.text.local)
@@ -1522,6 +1523,7 @@ impl IntoResponse for Failure {
 #[cfg(test)]
 pub(crate) mod tests {
     use axum::body::Body;
+    use futures_util::StreamExt;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -1954,6 +1956,43 @@ pub(crate) mod tests {
                 .count(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn the_status_says_an_import_runs_until_it_ends_or_its_page_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path());
+        let key = server.settings.get().key;
+        let working = || async {
+            let (_, status) = call(&server, "GET", "/v1/status", Some(&key), HERE, "").await;
+            status["working"].clone()
+        };
+        assert_eq!(working().await, false);
+        // An upload that stops arriving part-way.
+        let sent = b"--test\r\nContent-Disposition: form-data; name=\"model\"; filename=\"a.gguf\"\r\n\r\nGGUF";
+        let body = futures_util::stream::once(async { Ok::<_, Infallible>(sent.to_vec()) })
+            .chain(futures_util::stream::pending());
+        let mut request = axum::http::Request::post("/v1/import/file")
+            .header(header::HOST, "127.0.0.1:47800")
+            .header(header::AUTHORIZATION, format!("Bearer {key}"))
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+            .body(Body::from_stream(body))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(HERE.parse::<SocketAddr>().unwrap()));
+        let import = tokio::spawn(router(server.clone()).oneshot(request));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while working().await != true {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The page closes: its request is dropped.
+        import.abort();
+        let _ = import.await;
+        assert_eq!(working().await, false);
     }
 
     #[tokio::test]

@@ -280,6 +280,7 @@ For compatibility, version 2 keeps the original discovery service, pairing link 
   ],
   "pairing": false,
   "pairing_digits": false,
+  "working": false,
   "on_network": true,
   "addresses": ["192.168.1.20", "100.101.102.103"]
 }
@@ -294,6 +295,7 @@ For compatibility, version 2 keeps the original discovery service, pairing link 
 - `dictation_languages` are the languages the user dictates in, as ISO codes in the order picked (English unless chosen), and `auto_detect_language` says the speech model finds the language itself instead. The server only keeps them for its clients: they stay across speech models, and a speech request still names its own `language`. `PUT /v1/settings` takes at least one code (`bad_request` otherwise).
 - `devices` have times in seconds since 1970. `active` is exact to the minute. `api_credits` is always true: older apps read it to know that a device may use the owner's API models.
 - `pairing` says a pairing code can add a device; `pairing_digits` that its six digits still can (see [Adding a device](#adding-a-device)).
+- `working` says a model import or a provider sign-in runs, which stopping the server would cut off. Downloads, installs and requests are not counted. An older server never sends it.
 - `instructions` are the owner's own cleanup instructions (`base`, and one per writing style), and `own_instructions` are the defaults: the built-in words (`src/text/chat_instructions.json`), or newer ones from the signed catalogue's `chat_instructions`. `chat_instructions` holds the same defaults with their `format` and `updated` day, for an app that takes them when they are newer than its own. Dictation apps send their instructions with each `POST /v1/text`; the server puts the owner's words in place of the parts it knows. Only the owner changes them, all at once: a part that is absent or empty goes back to the default.
 - `addresses` are where another device may reach the server's computer, the likeliest first. A device keeps them, to find the server again on another network (Tailscale).
 
